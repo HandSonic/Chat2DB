@@ -1,22 +1,23 @@
 package ai.chat2db.community.domain.core.impl.task;
 
+import ai.chat2db.community.domain.api.model.task.ExportTaskSpec;
+import ai.chat2db.community.domain.api.model.task.ImportTaskSpec;
 import ai.chat2db.community.domain.api.model.task.Task;
 import ai.chat2db.community.domain.api.model.task.TaskConstants;
 import ai.chat2db.community.domain.api.model.task.TaskErrorCode;
 import ai.chat2db.community.domain.api.model.task.TaskEvent;
 import ai.chat2db.community.domain.api.model.task.TaskEventCode;
 import ai.chat2db.community.domain.api.model.task.TaskEventLevel;
-import ai.chat2db.community.domain.api.model.task.ExportTaskSpec;
-import ai.chat2db.community.domain.api.model.task.ImportTaskSpec;
 import ai.chat2db.community.domain.api.model.task.TaskSpec;
+import ai.chat2db.community.domain.api.model.task.TaskStage;
 import ai.chat2db.community.domain.api.model.task.TaskStatus;
 import ai.chat2db.community.domain.api.model.task.TaskStatusPatch;
-import ai.chat2db.community.domain.api.model.task.TaskStage;
 import ai.chat2db.community.domain.api.model.task.TaskTargetSnapshot;
 import ai.chat2db.community.domain.api.model.task.TaskType;
 import ai.chat2db.community.domain.api.model.task.extension.TaskExecutionContext;
 import ai.chat2db.community.domain.api.model.task.extension.TaskOperation;
 import ai.chat2db.community.domain.api.model.task.extension.TaskSubmissionContext;
+import ai.chat2db.community.domain.api.service.task.ArtifactService;
 import ai.chat2db.community.domain.api.service.task.TaskExecutor;
 import ai.chat2db.community.domain.api.service.task.TaskStorage;
 import ai.chat2db.community.domain.core.converter.ConnectionContextConverter;
@@ -131,6 +132,58 @@ public class LocalTaskManager {
         return (int) taskStorage.listNonTerminalTasks().stream()
                 .filter(task -> belongsTo(task, userId, organizationId))
                 .count();
+    }
+
+    /**
+     * Moves an owned task to the CANCELLED terminal status and interrupts its execution: the task's
+     * future is cancelled and every registered resource (running JDBC statements) is cancelled.
+     * Returns false when the task already reached a terminal status or does not exist.
+     */
+    boolean cancelTask(Long taskId) {
+        if (taskId == null) {
+            return false;
+        }
+        RunningTask runningTask = runningTaskRegistry.get(taskId);
+        if (runningTask == null) {
+            Task task = taskStorage.get(taskId).orElse(null);
+            return task != null && cancelPersistedTask(task);
+        }
+        runningTask.completionLock().lock();
+        try {
+            Task task = taskStorage.get(taskId).orElse(null);
+            if (task == null || TaskStatus.isTerminal(task.getStatus())) {
+                return false;
+            }
+            boolean wasRunning = TaskStatus.RUNNING.name().equals(task.getStatus());
+            // Persist the terminal status first: once the task is CANCELLED, the runner can no
+            // longer publish a SUCCESS result for it.
+            if (!cancelPersistedTask(task)) {
+                return false;
+            }
+            runningTask.requestCancellation(wasRunning);
+            if (!wasRunning) {
+                // A queued task never enters TaskRunner.run(), so its runner registration is released
+                // here; a task that does start sees the closed token and finishes without work.
+                runningTask.close();
+                runningTask.markFinished();
+                runningTaskRegistry.remove(taskId, runningTask);
+            }
+            return true;
+        } finally {
+            runningTask.completionLock().unlock();
+        }
+    }
+
+    private boolean cancelPersistedTask(Task task) {
+        Date now = new Date();
+        return taskStorage.compareAndSetStatus(task.getId(), task.getStatus(), TaskStatus.CANCELLED.name(),
+                TaskStatusPatch.builder()
+                        .stage(TaskStage.CANCELLED.name())
+                        .progressMessage("Task cancelled")
+                        .finishedAt(now)
+                        .updatedAt(now)
+                        .build(),
+                event(TaskEventCode.TASK_CANCELLED.name(), TaskEventLevel.INFO.name(), "Task cancelled"));
     }
 
     void prepareForUserExit(Long userId, Long organizationId) {
@@ -261,7 +314,8 @@ public class LocalTaskManager {
                 Map<String, Object> details = event.getDetails();
                 if (TaskEventCode.ARTIFACT_PREPARED.name().equals(event.getCode())) {
                     temporaryPath = detail(details, TaskConstants.ARTIFACT_TEMPORARY_PATH_DETAIL_KEY);
-                } else if (TaskEventCode.ARTIFACT_PUBLISHED.name().equals(event.getCode())) {
+                } else if (TaskEventCode.ARTIFACT_PUBLICATION_STARTED.name().equals(event.getCode())
+                        || TaskEventCode.ARTIFACT_PUBLISHED.name().equals(event.getCode())) {
                     publishedPath = detail(details, TaskConstants.ARTIFACT_ID_DETAIL_KEY);
                 }
             }
