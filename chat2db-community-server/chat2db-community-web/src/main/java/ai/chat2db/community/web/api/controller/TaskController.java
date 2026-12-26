@@ -4,6 +4,7 @@ import ai.chat2db.community.domain.api.model.PageResponse;
 import ai.chat2db.community.domain.api.model.task.Task;
 import ai.chat2db.community.domain.api.model.task.TaskEvent;
 import ai.chat2db.community.domain.api.model.task.TaskQuery;
+import ai.chat2db.community.domain.api.service.task.IImportTaskSubmissionService;
 import ai.chat2db.community.domain.api.service.task.TaskService;
 import ai.chat2db.community.tools.wrapper.result.ActionResult;
 import ai.chat2db.community.tools.wrapper.result.DataResult;
@@ -39,11 +40,15 @@ public class TaskController {
 
     private final TaskDownloadWebConverter taskDownloadWebConverter;
 
+    private final IImportTaskSubmissionService importTaskSubmissionService;
+
     public TaskController(TaskService taskService, TaskWebConverter taskWebConverter,
-            TaskDownloadWebConverter taskDownloadWebConverter) {
+            TaskDownloadWebConverter taskDownloadWebConverter,
+            IImportTaskSubmissionService importTaskSubmissionService) {
         this.taskService = taskService;
         this.taskWebConverter = taskWebConverter;
         this.taskDownloadWebConverter = taskDownloadWebConverter;
+        this.importTaskSubmissionService = importTaskSubmissionService;
     }
 
     @PostMapping("/export")
@@ -54,8 +59,18 @@ public class TaskController {
 
     @PostMapping("/import")
     public DataResult<TaskSubmitResponse> submitImport(@Valid @RequestBody TaskImportRequest request) {
-        Long taskId = taskService.submitImport(taskWebConverter.importRequest2spec(request));
+        Long taskId = importTaskSubmissionService.submit(
+                taskWebConverter.importRequest2spec(request), request.getFileId());
         return DataResult.of(new TaskSubmitResponse(taskId));
+    }
+
+    /**
+     * Continues an owned import as a new task, reading the source task's stored parameters and
+     * checkpoint. The static path plus one request object is the desktop bridge contract.
+     */
+    @PostMapping("/resume")
+    public DataResult<TaskSubmitResponse> resume(@Valid @RequestBody TaskIdRequest request) {
+        return DataResult.of(new TaskSubmitResponse(taskService.resumeImport(request.getTaskId())));
     }
 
     @GetMapping("/list")
@@ -82,6 +97,11 @@ public class TaskController {
                 request.effectiveLimit()));
     }
 
+    @PostMapping("/cancel")
+    public DataResult<Boolean> cancel(@Valid @RequestBody TaskIdRequest request) {
+        return DataResult.of(taskService.cancel(request.getTaskId()));
+    }
+
     @DeleteMapping("/delete")
     public ActionResult delete(@Valid TaskIdRequest request) {
         taskService.delete(request.getTaskId());
@@ -91,6 +111,15 @@ public class TaskController {
     @GetMapping("/artifact")
     public ResponseEntity<Resource> artifact(@Valid TaskIdRequest request) {
         return taskDownloadWebConverter.toResponse(taskService.resolveArtifact(request.getTaskId()));
+    }
+
+    /**
+     * Downloads the rejected-rows file of a task. Unlike the main artifact it is served for failed
+     * and cancelled tasks as well, because that is when it is needed.
+     */
+    @GetMapping("/error-artifact")
+    public ResponseEntity<Resource> errorArtifact(@Valid TaskIdRequest request) {
+        return taskDownloadWebConverter.toResponse(taskService.resolveErrorArtifact(request.getTaskId()));
     }
 
     @GetMapping("/active-count")
