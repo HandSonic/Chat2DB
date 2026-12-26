@@ -1,41 +1,6 @@
-import { DatabaseTypeCode } from '@/constants';
-import sqlServer from '@/service/sql';
 import * as monaco from 'monaco-editor';
 import { SqlStatement } from '@/typings/sqlParser';
 import { osNow } from '@/utils';
-/**
- * Format SQL.
- */
-
-/**
- * Format SQL.
- * @param sql SQL statement.
- * @param dbType Database type.
- * @returns Formatted SQL.
- */
-export function formatSql(sql: string, dbType?: DatabaseTypeCode): Promise<string> {
-  // const supportedLanguages = new Set(Object.values(DatabaseTypeCode).map((value) => value.toLowerCase()));
-  // const language = dbType?.toLowerCase();
-  // const sqlLang = language && supportedLanguages.has(language) ? language : 'sql';
-  // try {
-  //   const formattedSql = format(sql ?? '', { language: sqlLang });
-  //   if (formattedSql) {
-  //     resolve(formattedSql);
-  //     return;
-  //   }
-  // } catch (error) {
-  //   console.error('Frontend SQL formatting error:', error);
-  // }
-  return new Promise((resolve) => {
-    sqlServer
-      .sqlFormat({ sql, dbType })
-      .then(resolve)
-      .catch((error) => {
-        console.error('Server-side SQL formatting error:', error);
-        resolve(sql);
-      });
-  });
-}
 
 /**
  * Find the parser object at the current cursor position.
@@ -44,7 +9,7 @@ export function formatSql(sql: string, dbType?: DatabaseTypeCode): Promise<strin
  * @returns
  */
 
-export function findSqlStatement(curPosition: monaco.Position, sqlStatementList: SqlStatement[]) {
+export function findSqlStatement(curPosition: monaco.IPosition, sqlStatementList: SqlStatement[]) {
   return (sqlStatementList || []).find(
     (statement) =>
       (curPosition.lineNumber > statement.sqlStartRowNum ||
@@ -54,7 +19,7 @@ export function findSqlStatement(curPosition: monaco.Position, sqlStatementList:
   );
 }
 
-export function findNearestSQL(curPosition: monaco.Position, sqlStatementList: SqlStatement[]) {
+export function findNearestSQL(curPosition: monaco.IPosition, sqlStatementList: SqlStatement[]) {
   const curLine = curPosition.lineNumber;
   const curCol = curPosition.column;
 

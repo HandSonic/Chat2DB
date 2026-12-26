@@ -239,8 +239,12 @@ public class SUNDBMetaData extends DefaultMetaService implements IDbMetaData {
             function.setDatabaseName(databaseName);
             function.setSchemaName(schemaName);
             function.setFunctionName(functionName);
-            if (resultSet.next()) {
-                function.setFunctionBody(resultSet.getString("text") + "\n");
+            StringBuilder body = new StringBuilder();
+            while (resultSet.next()) {
+                body.append(resultSet.getString("TEXT")).append("\n");
+            }
+            if (body.length() > 0) {
+                function.setFunctionBody(body.toString());
             }
             return function;
         });
@@ -258,8 +262,8 @@ public class SUNDBMetaData extends DefaultMetaService implements IDbMetaData {
         String sql = String.format(ALL_PROCEDURES_SQL, getSQLIdentifierProcessor().escapeString(userName), getSQLIdentifierProcessor().escapeString(schemaName), SUNDBObjectTypeEnum.PROCEDURE.getObjectType());
         return DefaultSQLExecutor.getInstance().execute(connection, sql, resultSet -> {
             ArrayList<Procedure> procedures = new ArrayList<>();
-            Procedure procedure = new Procedure();
             while (resultSet.next()) {
+                Procedure procedure = new Procedure();
                 procedure.setProcedureName(resultSet.getString("OBJECT_NAME"));
                 procedures.add(procedure);
             }

@@ -1,6 +1,12 @@
+import {
+  createDashboardChartDeleter,
+  isDashboardMutationCurrent,
+  resolveDashboardMutationState,
+} from './dashboardMutation';
 import { StateCreator } from 'zustand';
 import { DashboardStore } from '../../store';
 import { CommonState } from './initialState';
+import { DashboardDetailRequestOwner } from './dashboardDetailRequest';
 import { runDashboardRefresh } from './refreshCurrentDashboard';
 import {
   createDashboard,
@@ -12,7 +18,6 @@ import {
 } from '@/service/dashboard';
 import i18n from '@/i18n';
 import { staticMessage } from '@chat2db/ui';
-import { filterSchemaByChartIds } from '@/utils/dashboard';
 
 export interface CommonAction {
   /** Set up Dashboard list */
@@ -36,6 +41,8 @@ export interface CommonAction {
   refreshCurrentDashboard: () => Promise<boolean>;
 }
 
+const dashboardDetailRequestOwner = new DashboardDetailRequestOwner();
+
 export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtools', never]], [], CommonAction> = (
   set,
   get,
@@ -50,6 +57,7 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
       const id = await createDashboard(dashboard);
       get().setSettingDashboard(undefined);
       const newDashboard = { ...dashboard, id };
+      dashboardDetailRequestOwner.invalidate();
       set({
         dashboardList: [newDashboard, ...get().dashboardList],
         currentDashboard: newDashboard,
@@ -80,19 +88,17 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
     }
   },
   setCurrentDashboard: async (dashboard) => {
+    dashboardDetailRequestOwner.invalidate();
     set({ currentDashboard: dashboard });
   },
   updateDashboard: (dashboard) => {
     if (!dashboard) return;
     updateDashboard(dashboard).then(() => {
-      set({
-        currentDashboard: {
-          ...(get().currentDashboard || {}),
-          ...dashboard,
-        },
-        dashboardList: get().dashboardList.map((item) => (item.id === dashboard.id ? dashboard : item)),
-      });
-      get().setSettingDashboard(undefined);
+      const currentDashboard = get().currentDashboard;
+      set(resolveDashboardMutationState(currentDashboard, get().dashboardList, dashboard));
+      if (isDashboardMutationCurrent(currentDashboard, dashboard)) {
+        get().setSettingDashboard(undefined);
+      }
     });
   },
   deleteDashboard: async (id) => {
@@ -114,28 +120,22 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
     // set({ currentDashboard: { ...currentDashboard, schema: JSON.stringify(layout) } });
     get().updateDashboard({ ...currentDashboard, schema: JSON.stringify(layout) });
   },
-  deleteChart: (id) => {
-    return deleteChart({ id }).then(() => {
-      if (!get().currentDashboard?.id) return;
-      const newChartIds = get().currentDashboard?.chartIds?.filter((t) => t !== id);
-      const newDashboardDetail: any = {
-        ...get().currentDashboard,
-        chartIds: newChartIds,
-        schema: filterSchemaByChartIds(newChartIds, get().currentDashboard?.schema),
-      };
-      set({ currentDashboard: newDashboardDetail });
-      get().updateDashboard(newDashboardDetail);
-    });
-  },
+  deleteChart: createDashboardChartDeleter({
+    current: () => get().currentDashboard,
+    remove: (id) => deleteChart({ id }),
+    publish: (patch) => set(resolveDashboardMutationState(get().currentDashboard, get().dashboardList, patch)),
+    save: updateDashboard,
+  }),
   getDashboardById: (id) => {
     // This is not possible on the desktop
     // if (!checkIsSharePage()) {
     //   history.pushState(null, '', `/dashboard/${id}`);
     // }
     // set({ currentDashboard: null });
-    return getDashboardById({ id }).then((res) => {
-      set({ currentDashboard: res });
-    });
+    return dashboardDetailRequestOwner.run(
+      () => getDashboardById({ id }),
+      (dashboard) => set({ currentDashboard: dashboard }),
+    );
   },
   refreshCurrentDashboard: () => {
     const currentDashboardId = get().currentDashboard?.id;

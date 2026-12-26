@@ -15,7 +15,7 @@ const dashboard = (id: number, name = `Dashboard ${id}`): IDashboardItem => ({ i
 const page = (data: IDashboardItem[], hasNextPage = false): DashboardPage => ({ data, hasNextPage });
 
 // Run the production Zustand store, replacing network and UI side effects only.
-function createStore(fetchPage: FetchPage) {
+function createStore(fetchPage: FetchPage, services: Partial<typeof import('@/service/dashboard')> = {}) {
   const selectedIds: number[] = [];
   const modules = new Map<string, { exports: unknown }>();
   const load = (filename: string): unknown => {
@@ -35,10 +35,10 @@ function createStore(fetchPage: FetchPage) {
             selectedIds.push(id);
             return dashboard(id);
           },
+          ...services,
         };
       if (name === '@/i18n') return (key: string) => key;
       if (name === '@chat2db/ui') return { staticMessage: { success() {}, error() {} } };
-      if (name === '@/utils/dashboard') return {};
       if (!name.startsWith('.') && !name.startsWith('@/')) return requirePackage(name);
       const resolved = name.startsWith('@/')
         ? path.join(clientRoot, 'src', name.slice(2))
@@ -55,6 +55,25 @@ function createStore(fetchPage: FetchPage) {
   ).useDashboardStore;
   return { store, selectedIds };
 }
+
+test('creating a dashboard keeps it selected when a previous detail load finishes', async () => {
+  let respond!: (item: IDashboardItem) => void;
+  const pending = new Promise<IDashboardItem>((resolve) => {
+    respond = resolve;
+  });
+  const { store } = createStore(async () => page([]), {
+    getDashboardById: () => pending,
+    createDashboard: async () => 2,
+  });
+  const load = store.getState().getDashboardById(1);
+  await store.getState().createDashboard({ name: 'New' });
+  assert.equal(store.getState().currentDashboard?.id, 2);
+
+  respond(dashboard(1));
+  await load;
+  assert.deepEqual(store.getState().currentDashboard, dashboard(2, 'New'));
+  assert.deepEqual(store.getState().dashboardList, [dashboard(2, 'New')]);
+});
 
 test('concurrent list entry points request each page only once', async () => {
   let resolve!: (value: DashboardPage) => void;
@@ -150,4 +169,43 @@ test('an explicit dashboard route keeps control of its selection', async () => {
   const { store, selectedIds } = createStore(async () => page([dashboard(1)]));
   await store.getState().queryDashboardList(42);
   assert.deepEqual(selectedIds, []);
+});
+
+test('overlapping chart deletions stay removed after switching dashboards', async () => {
+  const complete = new Map<number, () => void>();
+  const writes: IDashboardItem[] = [];
+  let finishFirst!: () => void;
+  const saving = new Promise<boolean>((resolve) => {
+    finishFirst = () => resolve(true);
+  });
+  const { store } = createStore(async () => page([]), {
+    deleteChart: ({ id }) => new Promise<string>((resolve) => complete.set(id, () => resolve('success'))),
+    updateDashboard: async (item) => {
+      writes.push(item);
+      return writes.length === 1 ? saving : true;
+    },
+  });
+  const source = {
+    ...dashboard(1),
+    chartIds: [10, 20, 30],
+    schema: JSON.stringify([{ i: '10' }, { i: '20' }, { i: '30' }]),
+  };
+  const other = dashboard(2);
+  store.setState({ currentDashboard: source, dashboardList: [source, other] });
+  const first = store.getState().deleteChart(10);
+  const second = store.getState().deleteChart(20);
+  store.getState().setCurrentDashboard(other);
+
+  complete.get(20)!();
+  complete.get(10)!();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(writes.length, 1, 'do not let the older save finish after the newer one');
+  assert.deepEqual(writes[0].chartIds, [10, 30]);
+  finishFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(writes[1].chartIds, [30]);
+  assert.deepEqual(JSON.parse(writes[1].schema!), [{ i: '30' }]);
+  assert.equal(writes[1].id, source.id);
+  assert.deepEqual(store.getState().dashboardList[0].chartIds, [30]);
+  assert.deepEqual(store.getState().currentDashboard, other);
 });
