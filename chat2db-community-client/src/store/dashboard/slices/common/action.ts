@@ -2,7 +2,9 @@ import { createDashboardChartDeleter, resolveDashboardMutationState } from './da
 import { StateCreator } from 'zustand';
 import { DashboardStore } from '../../store';
 import { CommonState } from './initialState';
+import { createDashboardChartSaver } from './dashboardChartSave';
 import { DashboardDetailRequestOwner } from './dashboardDetailRequest';
+import type { IChartItem } from '@/typings';
 import { runDashboardRefresh } from './refreshCurrentDashboard';
 import {
   createDashboard,
@@ -33,6 +35,7 @@ export interface CommonAction {
   // Change the layout of the dashboard
   updateDashboardLayout: (layout: any) => void;
   getDashboardById: (id: number) => Promise<void>;
+  createDashboardChart: (chart: IChartItem) => Promise<number | undefined>;
   // Refresh the current report details page
   refreshCurrentDashboard: () => Promise<boolean>;
 }
@@ -76,7 +79,7 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
       });
 
       const { currentDashboard } = get();
-      if (!currentDashboard && !dashboardId && res.data?.[0]?.id) {
+      if (!currentDashboard && !dashboardId && dashboardDetailRequestOwner.pendingId == null && res.data?.[0]?.id) {
         get()
           .getDashboardById(res.data[0].id)
           .catch(() => undefined);
@@ -97,14 +100,13 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
   deleteDashboard: async (id) => {
     return deleteDashboard({ id }).then(() => {
       const dashboardList = get().dashboardList.filter((item) => item.id !== id);
-      set({
-        dashboardList: dashboardList,
-      });
-      // If you delete the currently selected dashboard
+      if (dashboardDetailRequestOwner.pendingId === id) dashboardDetailRequestOwner.invalidate();
+      // Falling back after deletion must not cancel a switch to another dashboard.
       const { currentDashboard } = get();
-      if (currentDashboard?.id === id) {
-        get().setCurrentDashboard(dashboardList[0]);
-      }
+      set({
+        dashboardList,
+        currentDashboard: currentDashboard?.id === id ? dashboardList[0] : currentDashboard,
+      });
       staticMessage.success(i18n('common.text.successfullyDelete'));
     });
   },
@@ -119,7 +121,10 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
     current: () => get().currentDashboard,
     lookup: (id) => get().dashboardList.find((item) => item.id === id),
     remove: (id) => deleteChart({ id }),
-    publish: (patch) => set(resolveDashboardMutationState(get().currentDashboard, get().dashboardList, patch)),
+    publish: (patch) => {
+      dashboardDetailRequestOwner.recordSavedLayout(patch);
+      set(resolveDashboardMutationState(get().currentDashboard, get().dashboardList, patch));
+    },
     save: updateDashboard,
   }),
   getDashboardById: (id) => {
@@ -129,12 +134,34 @@ export const createCommonAction: StateCreator<DashboardStore, [['zustand/devtool
     // }
     // set({ currentDashboard: null });
     return dashboardDetailRequestOwner.run(
+      id,
       () => getDashboardById({ id }),
-      (dashboard) => set({ currentDashboard: dashboard }),
+      (dashboard, layout) => {
+        const detail = layout ? { ...dashboard, ...layout } : dashboard;
+        set(({ dashboardList }) => ({
+          currentDashboard: detail,
+          dashboardList: dashboardList.map((item) => (item.id === id ? detail : item)),
+        }));
+      },
     );
   },
-  refreshCurrentDashboard: () => {
+  createDashboardChart: createDashboardChartSaver(
+    () => get().currentDashboard,
+    (patch) => {
+      const { id } = patch;
+      // Keep a pending selection, but do not let its older layout undo a successful save.
+      dashboardDetailRequestOwner.recordSavedLayout(patch);
+      set(({ currentDashboard, dashboardList }) => ({
+        currentDashboard: currentDashboard?.id === id ? { ...currentDashboard, ...patch } : currentDashboard,
+        dashboardList: dashboardList.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+      }));
+    },
+  ),
+  refreshCurrentDashboard: async () => {
     const currentDashboardId = get().currentDashboard?.id;
+    // The previous dashboard remains visible while the selected dashboard is loading.
+    const pendingId = dashboardDetailRequestOwner.pendingId;
+    if (pendingId != null && pendingId !== currentDashboardId) return false;
     return runDashboardRefresh(currentDashboardId, (dashboardId) => get().getDashboardById(dashboardId));
   },
 });

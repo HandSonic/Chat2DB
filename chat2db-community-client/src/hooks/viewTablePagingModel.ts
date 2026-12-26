@@ -1,6 +1,7 @@
 import type { IExecuteSqlParams, IManageResultData } from '@/typings';
 import type { SqlExecutionEvent } from '@/service/sqlExecutionStream';
 import { processResultDataList } from '@/utils/resultData';
+import { isLatestRequest, type RequestGenerationRef } from '@/utils/latestRequest';
 
 export type ViewTableStreamEventType = 'resultStarted' | 'rows' | 'resultFinished';
 
@@ -106,6 +107,32 @@ export function reduceViewTablePagingEvent(
     state: nextState,
     completedResult: event.eventType === 'resultFinished' && result.success ? result : undefined,
   };
+}
+
+// Paging has its own SQL executor, but a reload of the table supersedes it too.
+export async function runViewTablePage(
+  generationRef: RequestGenerationRef,
+  execute: () => Promise<IManageResultData | undefined>,
+) {
+  const generation = generationRef.current;
+  try {
+    const page = await execute();
+    return isLatestRequest(generationRef, generation) ? page : undefined;
+  } catch (error) {
+    if (isLatestRequest(generationRef, generation)) throw error;
+  }
+}
+
+export function settleViewTablePage(
+  current: IManageResultData[] | undefined,
+  page: IManageResultData | undefined,
+  confirmedResult: IManageResultData,
+) {
+  const currentResult = current?.[0];
+  // A new table load always receives a fresh UUID, even for the same SQL.
+  if (!currentResult || currentResult.uuid !== confirmedResult.uuid) return current;
+  // If the reload also failed, reset the optimistic toolbar on the rows still mounted.
+  return replaceViewTableResult(current, page ?? currentResult);
 }
 
 export function replaceViewTableResult(

@@ -1,16 +1,37 @@
-export class DashboardDetailRequestOwner {
-  private generation = 0;
+import type { IDashboardItem } from '@/typings';
 
-  invalidate() {
-    this.generation += 1;
+type SavedLayout = Pick<IDashboardItem, 'chartIds' | 'schema'>;
+type PendingDetail = { id: number; layout?: SavedLayout };
+
+export class DashboardDetailRequestOwner {
+  private pending?: PendingDetail;
+
+  get pendingId() {
+    return this.pending?.id;
   }
 
-  async run<T>(request: () => Promise<T>, commit: (result: T) => void): Promise<void> {
-    const generation = this.generation + 1;
-    this.generation = generation;
-    const result = await request();
-    if (this.generation === generation) {
-      commit(result);
+  invalidate() {
+    this.pending = undefined;
+  }
+
+  recordSavedLayout({ id, chartIds, schema }: IDashboardItem) {
+    if (this.pending && this.pending.id === id) {
+      this.pending.layout = { chartIds, schema };
+    }
+  }
+
+  async run<T>(
+    id: number,
+    request: () => Promise<T>,
+    commit: (result: T, layout?: SavedLayout) => void,
+  ): Promise<void> {
+    const pending: PendingDetail = { id };
+    this.pending = pending;
+    try {
+      const result = await request();
+      if (this.pending === pending) commit(result, pending.layout);
+    } finally {
+      if (this.pending === pending) this.invalidate();
     }
   }
 }

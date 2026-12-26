@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+import type { SqlStatement } from '@/typings/sqlParser';
 import {
   SqlParserRequestCoordinator,
   runAfterCommittedSqlParser,
@@ -385,6 +387,110 @@ async function testExplicitSelectionWhenDocumentExceedsParserLimit() {
   assert.deepEqual(executions, [selection, selection, selection]);
 }
 
+async function testSameLineExecutionTargets() {
+  // Load the production helpers without importing the browser-only SQL service or OS detection.
+  const helpers = {} as typeof import('../helper/utils');
+  const source = readFileSync('src/components/SQLEditor/helper/utils.ts', 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  });
+  new Function('exports', 'require', outputText)(helpers, () => ({ osNow: () => ({ isMac: false }) }));
+  const { findNearestSQL, findSqlStatement } = helpers;
+  const first = { sql: 'SELECT 1;', sqlStartRowNum: 1, sqlStartColNum: 1, sqlEndRowNum: 1, sqlEndColNum: 10 };
+  const second = { ...first, sql: 'SELECT 2;', sqlStartColNum: 11, sqlEndColNum: 20 };
+  const statements = [first, second] as SqlStatement[];
+  const cursor = { lineNumber: 1, column: 15 };
+  assert.equal(findSqlStatement(cursor, statements), second);
+  assert.equal(findNearestSQL(cursor, statements), second);
+  assert.equal(findNearestSQL({ lineNumber: 2, column: 1 }, statements), null);
+  assert.equal(findNearestSQL({ lineNumber: 1, column: 21 }, statements), second);
+
+  // With no whitespace after the delimiter, a token's end column is the next token's start.
+  const adjacent = [first, { ...second, sqlStartColNum: 10, sqlEndColNum: 19 }] as SqlStatement[];
+  assert.equal(findSqlStatement({ lineNumber: 1, column: 10 }, adjacent), adjacent[1]);
+  assert.equal(findSqlStatement({ lineNumber: 1, column: 10 }, statements), first);
+  const multiline = [
+    { ...first, sqlEndRowNum: 2 },
+    { ...second, sqlStartRowNum: 2, sqlEndRowNum: 2 },
+  ] as SqlStatement[];
+  assert.equal(findNearestSQL({ lineNumber: 2, column: 15 }, multiline), multiline[1]);
+  const gap = [
+    { ...first, sqlEndRowNum: 2, sqlEndColNum: 4 },
+    { ...second, sqlStartRowNum: 2, sqlStartColNum: 12, sqlEndRowNum: 3, sqlEndColNum: 6 },
+  ] as SqlStatement[];
+  assert.equal(findNearestSQL({ lineNumber: 2, column: 7 }, gap), gap[0]);
+
+  // MySQL counts code points before each token but uses UTF-16 for the final token's length.
+  const sql = "SELECT '😀';SELECT 2;";
+  const mysql = [
+    { ...first, sql: "SELECT '😀'", sqlEndColNum: 12 },
+    { ...second, sql: 'SELECT 2', sqlStartColNum: 12, sqlEndColNum: 20 },
+  ] as SqlStatement[];
+  const aligned = helpers.alignSqlStatementColumns(sql, mysql);
+  assert.equal(findSqlStatement({ lineNumber: 1, column: 12 }, aligned)?.sql, mysql[0].sql);
+  assert.equal(findNearestSQL({ lineNumber: 1, column: 13 }, aligned)?.sql, mysql[1].sql);
+  assert.equal(aligned[1].sqlEndColNum, 21);
+  assert.deepEqual(helpers.alignSqlStatementColumns(sql, aligned), aligned, 'UTF-16 columns stay unchanged');
+  const multilineSql = "SELECT\n'😀😀';SELECT 2;";
+  const twoRows = helpers.alignSqlStatementColumns(multilineSql, [
+    { ...mysql[0], sql: "SELECT\n'😀😀'", sqlEndRowNum: 2, sqlEndColNum: 7 },
+    { ...mysql[1], sqlStartRowNum: 2, sqlEndRowNum: 2, sqlStartColNum: 6, sqlEndColNum: 14 },
+  ]);
+  assert.equal(findNearestSQL({ lineNumber: 2, column: 7 }, twoRows), twoRows[0]);
+  assert.equal(twoRows[1].sqlStartColNum, 8);
+  const annotated = helpers.alignSqlStatementColumns('-- note\r\n' + sql, [
+    { ...mysql[1], sql: '-- note\nSELECT 2', comment: 'note', sqlStartRowNum: 2, sqlEndRowNum: 2 },
+  ]);
+  assert.equal(annotated[0].sqlStartColNum, 13);
+  assert.equal(annotated[0].sql, '-- note\nSELECT 2');
+  const transformed = { ...mysql[1], sql: 'SELECT something_else' };
+  assert.equal(helpers.alignSqlStatementColumns(sql, [transformed])[0], transformed);
+
+  // The raw column of SELECT 1 also matches a prefix of the previous SELECT 11.
+  const prefixSql = "SELECT '😀😀😀😀😀😀😀😀😀😀';SELECT 11;SELECT 1;SELECT 3;";
+  const prefixStatements = [
+    { ...first, sql: "SELECT '😀😀😀😀😀😀😀😀😀😀'", sqlEndColNum: 30 },
+    { ...second, sql: 'SELECT 11', sqlStartColNum: 21, sqlEndColNum: 30 },
+    { ...second, sql: 'SELECT 1', sqlStartColNum: 31, sqlEndColNum: 39 },
+    { ...second, sql: 'SELECT 3', sqlStartColNum: 40, sqlEndColNum: 48 },
+  ] as SqlStatement[];
+  const adjusted = helpers.alignSqlStatementColumns(prefixSql, prefixStatements);
+  const third = { lineNumber: 1, column: 41 };
+  assert.equal(findNearestSQL(third, adjusted)?.sql, 'SELECT 1');
+  assert.equal(findSqlStatement(third, adjusted)?.sql, 'SELECT 1');
+  assert.deepEqual(adjusted.map((item) => item.sqlStartColNum), [1, 31, 41, 50]);
+  assert.deepEqual(helpers.alignSqlStatementColumns(prefixSql, adjusted), adjusted);
+
+  // A comment can match the raw column exactly; the next statement disambiguates the parser's units.
+  const commentSql = "SELECT '😀😀😀😀😀😀😀😀😀😀';/*SELECT 1*/SELECT 1;SELECT 2;";
+  const withComment = [
+    prefixStatements[0],
+    { ...second, sql: 'SELECT 1', sqlStartColNum: 33, sqlEndColNum: 41 },
+    { ...second, sql: 'SELECT 2', sqlStartColNum: 42, sqlEndColNum: 50 },
+  ] as SqlStatement[];
+  const projected = helpers.alignSqlStatementColumns(commentSql, withComment);
+  const lastDigit = { lineNumber: 1, column: 50 };
+  assert.equal(findNearestSQL(lastDigit, projected)?.sql, 'SELECT 1');
+  assert.equal(findSqlStatement(lastDigit, projected)?.sql, 'SELECT 1');
+  assert.deepEqual(projected.map((item) => item.sqlStartColNum), [1, 43, 52]);
+  assert.deepEqual(helpers.alignSqlStatementColumns(commentSql, projected), projected);
+  const ambiguous = helpers.alignSqlStatementColumns(commentSql.slice(0, 51), withComment.slice(0, 2));
+  assert.equal(findNearestSQL(lastDigit, ambiguous), null, 'never guess when both coordinate systems match');
+
+  const selected = createSqlExecutionTargetSnapshot('SELECT 2', cursor);
+  const executions: string[] = [];
+  await runAfterCommittedSqlParser(
+    async () => {
+      cursor.column = 1;
+      return 'committed';
+    },
+    () => {
+      executions.push(resolveSqlExecutionTarget(selected, (pos) => findSqlStatement(pos, statements)?.sql ?? '').sql);
+    },
+  );
+  assert.deepEqual(executions, ['SELECT 2']);
+}
+
 function testProductionExecutionPathsUseCommittedParserState() {
   const editorSource = readFileSync('src/components/SQLEditor/editor/SQLEditor/index.tsx', 'utf8');
   const operationSource = readFileSync(
@@ -403,6 +509,15 @@ function testProductionExecutionPathsUseCommittedParserState() {
     operationSource.indexOf('const handleExecuteSingleSQL'),
     operationSource.indexOf('const handleShortCutExecuteSQL'),
   );
+  const gutterExecutionSource = editorSource.slice(
+    editorSource.indexOf('const handleClickExecuteButton'),
+    editorSource.indexOf('const handleHover ='),
+  );
+  assert.match(
+    gutterExecutionSource,
+    /createSqlExecutionTargetSnapshot\([\s\S]*?getSelectedContent\(\)[\s\S]*?getPosition\(\)[\s\S]*?await runAfterCommittedSqlParser\([\s\S]*?resolveSqlExecutionTarget\([\s\S]*?findSqlStatement\(/,
+    'the gutter must prefer the trigger-time selection and otherwise use the decorated statement by row and column',
+  );
   const shortcutExecutionSource = operationSource.slice(
     operationSource.indexOf('const handleShortCutExecuteSQL'),
     operationSource.indexOf('/** Save current editor data. */'),
@@ -414,6 +529,7 @@ function testProductionExecutionPathsUseCommittedParserState() {
     'the immediate Monaco content event must invalidate stale parser state',
   );
   assert.match(editorSource, /onContentChange=\{handleImmediateContentChange\}/);
+  assert.match(editorSource, /const nextSqlStatementList = alignSqlStatementColumns\(sql, sqlStatementList \|\| \[\]\)/);
   const immediate = editorSource.slice(
     editorSource.indexOf('const handleImmediateContentChange'),
     editorSource.indexOf('const handleValueChange'),
@@ -486,6 +602,7 @@ void Promise.all([
   testDeferredExecutionUsesTriggerTimeSelectionAndCursor(),
   testQuickParserFailureOnlyAllowsCurrentExplicitSelection(),
   testExplicitSelectionWhenDocumentExceedsParserLimit(),
+  testSameLineExecutionTargets(),
   testProductionExecutionPathsUseCommittedParserState(),
 ])
   .then(() => console.log('SQL parser request coordinator tests passed'))

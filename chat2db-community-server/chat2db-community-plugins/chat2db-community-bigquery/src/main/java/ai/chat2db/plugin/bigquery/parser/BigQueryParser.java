@@ -288,15 +288,20 @@ public class BigQueryParser extends PgsqlSqlParser {
         CASE_STATEMENT
     }
 
+    private enum ProcedureHeader {
+        NONE, CREATE, PROCEDURE, PARAMETERS
+    }
+
     private static final class ScriptBlockTracker {
 
         private final Deque<ScriptBlock> blocks = new ArrayDeque<>();
         private boolean atStatementStart = true;
-        private boolean pendingLabel;
+        private String labelCandidate;
         private boolean pendingBegin;
         private boolean pendingEnd;
         private boolean pendingEndAtStatementStart;
         private boolean pendingExceptionHandler;
+        private ProcedureHeader procedureHeader = ProcedureHeader.NONE;
         private char pathSeparator;
         private int caseExpressionDepth;
 
@@ -304,7 +309,7 @@ public class BigQueryParser extends PgsqlSqlParser {
             if (insideBrackets) {
                 return;
             }
-            pendingLabel = false;
+            flushLabelCandidate();
             char prefix = pathSeparator;
             pathSeparator = 0;
             // '-' and '/' also introduce operands, including 1-CASE and 8/CASE.
@@ -348,11 +353,40 @@ public class BigQueryParser extends PgsqlSqlParser {
                 blocks.push(ScriptBlock.BEGIN);
                 atStatementStart = true;
             }
-            boolean tokenStartsStatement = atStatementStart;
+            // A keyword such as LOOP may instead name a label. Wait for the
+            // next non-comment, non-whitespace character before opening a block.
+            if (atStatementStart) {
+                labelCandidate = token;
+                return;
+            }
+            acceptKeyword(token, prefix);
+        }
 
+        private void flushLabelCandidate() {
+            if (labelCandidate != null) {
+                acceptKeyword(labelCandidate, (char) 0);
+                labelCandidate = null;
+            }
+        }
+
+        private void acceptKeyword(String token, char prefix) {
+            // CREATE [OR REPLACE] PROCEDURE is the one place a block can start
+            // mid-statement. Its name can itself be "begin", before the parameters.
+            if (procedureHeader == ProcedureHeader.CREATE && !"OR".equals(token) && !"REPLACE".equals(token)) {
+                procedureHeader = "PROCEDURE".equals(token) ? ProcedureHeader.PROCEDURE : ProcedureHeader.NONE;
+            }
             switch (token) {
+                case "CREATE" -> {
+                    if (atStatementStart) {
+                        procedureHeader = ProcedureHeader.CREATE;
+                    }
+                    atStatementStart = false;
+                }
                 case "BEGIN" -> {
-                    pendingBegin = true;
+                    pendingBegin = atStatementStart || procedureHeader == ProcedureHeader.PARAMETERS;
+                    if (pendingBegin) {
+                        procedureHeader = ProcedureHeader.NONE;
+                    }
                     atStatementStart = false;
                 }
                 case "END" -> {
@@ -419,10 +453,7 @@ public class BigQueryParser extends PgsqlSqlParser {
                 case "ELSEIF" -> atStatementStart = false;
                 case "WHEN" -> atStatementStart = false;
                 case "UNTIL" -> atStatementStart = false;
-                default -> {
-                    atStatementStart = false;
-                    pendingLabel = tokenStartsStatement;
-                }
+                default -> atStatementStart = false;
             }
         }
 
@@ -433,34 +464,32 @@ public class BigQueryParser extends PgsqlSqlParser {
             if (Character.isWhitespace(delimiter)) {
                 return;
             }
-            if (delimiter == '.' || delimiter == '@' || delimiter == '-' || delimiter == '/') {
-                // Reserved path components and named parameters do not open script blocks.
-                pathSeparator = delimiter;
-                pendingLabel = false;
+            if (delimiter == ':' && labelCandidate != null) {
+                labelCandidate = null;
+                atStatementStart = true;
                 return;
             }
-            if (delimiter == ':') {
-                if (pendingLabel) {
-                    atStatementStart = true;
-                } else {
-                    // A colon is also permitted in a legacy-style table path. A real label
-                    // has already been recognized above, so remaining uses cannot start a
-                    // script block with their following identifier.
-                    pathSeparator = delimiter;
-                }
-                pendingLabel = false;
+            flushLabelCandidate();
+            if (delimiter == '(' && procedureHeader == ProcedureHeader.PROCEDURE) {
+                procedureHeader = ProcedureHeader.PARAMETERS;
+            }
+            if (delimiter == '.' || delimiter == '@' || delimiter == '-' || delimiter == '/' || delimiter == ':') {
+                // Reserved path components (including legacy table paths) and named parameters.
+                pathSeparator = delimiter;
                 return;
+            }
+            if (delimiter == '`' && (atStatementStart || pendingBegin)) {
+                labelCandidate = "`";
             }
             pathSeparator = 0;
-            pendingLabel = false;
         }
 
         boolean shouldSplitAtSemicolon() {
             finishPending();
             boolean shouldSplit = blocks.isEmpty();
             atStatementStart = true;
-            pendingLabel = false;
             pendingExceptionHandler = false;
+            procedureHeader = ProcedureHeader.NONE;
             pathSeparator = 0;
             // A path such as project-case can look like subtraction until the boundary.
             caseExpressionDepth = 0;
@@ -472,6 +501,7 @@ public class BigQueryParser extends PgsqlSqlParser {
         }
 
         private void finishPending() {
+            flushLabelCandidate();
             if (pendingBegin) {
                 pendingBegin = false;
                 blocks.push(ScriptBlock.BEGIN);
