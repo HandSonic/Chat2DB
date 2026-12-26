@@ -75,6 +75,24 @@ test('creating a dashboard keeps it selected when a previous detail load finishe
   assert.deepEqual(store.getState().dashboardList, [dashboard(2, 'New')]);
 });
 
+test('initial detail failure allows a retry and explicit refresh still reports errors', async () => {
+  let attempts = 0;
+  const { store } = createStore(async () => page([dashboard(1)]), {
+    getDashboardById: async ({ id }) => {
+      attempts += 1;
+      if (attempts !== 2) throw new Error('offline');
+      return dashboard(id);
+    },
+  });
+  await store.getState().queryDashboardList();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(store.getState().currentDashboard, null);
+  assert.equal(store.getState().dashboardListStatus, 'success');
+  await store.getState().getDashboardById(1);
+  assert.equal(store.getState().currentDashboard?.id, 1);
+  await assert.rejects(store.getState().refreshCurrentDashboard(), /offline/);
+});
+
 test('concurrent list entry points request each page only once', async () => {
   let resolve!: (value: DashboardPage) => void;
   const pending = new Promise<DashboardPage>((done) => {
@@ -208,4 +226,58 @@ test('overlapping chart deletions stay removed after switching dashboards', asyn
   assert.equal(writes[1].id, source.id);
   assert.deepEqual(store.getState().dashboardList[0].chartIds, [30]);
   assert.deepEqual(store.getState().currentDashboard, other);
+});
+
+test('a delayed removal keeps charts added to the owner before navigating away', async () => {
+  let finish!: () => void;
+  const writes: IDashboardItem[] = [];
+  const { store } = createStore(async () => page([]), {
+    deleteChart: () => new Promise<string>((resolve) => {
+      finish = () => resolve('success');
+    }),
+    updateDashboard: async (item) => {
+      writes.push(item);
+      return true;
+    },
+  });
+  const original = { ...dashboard(1), chartIds: [10, 20] };
+  const other = dashboard(2);
+  store.setState({ currentDashboard: original, dashboardList: [original, other] });
+  const deletion = store.getState().deleteChart(10);
+  const edited = { ...original, chartIds: [10, 20, 30], schema: '[{"i":"10"},{"i":"20"},{"i":"30"}]' };
+  await store.getState().updateDashboard(edited);
+  store.getState().setCurrentDashboard(other);
+  finish();
+  await deletion;
+  assert.deepEqual(writes[1].chartIds, [20, 30]);
+  assert.equal(writes[1].schema, '[{"i":"20"},{"i":"30"}]');
+  assert.deepEqual(store.getState().currentDashboard, other);
+});
+
+test('failed updates keep the settings open and leave the selected dashboard intact', async () => {
+  const { store } = createStore(async () => page([]), {
+    updateDashboard: async () => {
+      throw new Error('save failed');
+    },
+  });
+  const selected = dashboard(1);
+  store.setState({ currentDashboard: selected, settingDashboard: selected, dashboardList: [selected] });
+  await store.getState().handleConfirmSettingModal(dashboard(1, 'Changed'));
+  assert.deepEqual(store.getState().settingDashboard, selected);
+  assert.deepEqual(store.getState().currentDashboard, selected);
+  await assert.rejects(store.getState().updateDashboard(dashboard(1, 'Retry')), /save failed/);
+});
+
+test('a layout save failure after a successful chart deletion keeps the chart removed', async () => {
+  const { store } = createStore(async () => page([]), {
+    deleteChart: async () => 'success',
+    updateDashboard: async () => {
+      throw new Error('layout failed');
+    },
+  });
+  const selected = { ...dashboard(1), chartIds: [10, 20], schema: '[{"i":"10"},{"i":"20"}]' };
+  store.setState({ currentDashboard: selected, dashboardList: [selected] });
+  await assert.rejects(store.getState().deleteChart(10), /layout failed/);
+  assert.deepEqual(store.getState().currentDashboard?.chartIds, [20]);
+  assert.equal(store.getState().dashboardList[0].schema, '[{"i":"20"}]');
 });
