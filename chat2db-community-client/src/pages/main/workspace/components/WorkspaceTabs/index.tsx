@@ -19,7 +19,7 @@ import {
 } from '@dnd-kit/core';
 
 // ----- constants -----
-import { ConsoleOpenedStatus, WorkspaceTabType, workspaceTabConfig } from '@/constants';
+import { ConsoleOpenedStatus, DatabaseCapability, WorkspaceTabType, workspaceTabConfig } from '@/constants';
 import { DEFAULT_TERMINAL_SETTINGS } from '@/constants/terminal';
 import {
   IWorkspaceTab,
@@ -34,18 +34,22 @@ import CustomTabs, { ITabContextActions, ITabItem } from '@/components/Tabs';
 import ViewTable from '@/components/ViewTable';
 import DatabaseTableEditor from '@/blocks/DatabaseTableEditor';
 import SQLExecute from '../SQLExecute';
+import LazyMount from '@/components/LazyMount';
 import NewViewAllTable from '../NewViewAllTable';
 import WorkspaceRightEmpty from '../WorkspaceRightEmpty';
 import RedisAllData from '@/blocks/RedisAllData';
 import Iconfont from '@/components/Iconfont';
 import { useZoerStore } from '@/store/zoer';
 import AccountPrivilegePanel from '../AccountPrivilegePanel';
+import ActiveTransactionsContent from '@/blocks/NewTree/components/ActiveTransactionsContent';
 import ContentDiffTab from './ContentDiffTab';
 import FilePreviewTab from './FilePreviewTab';
 import TerminalTab from './TerminalTab';
+import LocalFileTabContent from './LocalFileTabContent';
 
 // ---- store -----
 import { useWorkspaceStore } from '@/store/workspace';
+import { handleConsoleCreation } from '@/store/workspace/utils/createConsoleRequest';
 import { useGlobalStore } from '@/store/global';
 import { getPersistableActiveConsoleId } from '@/store/workspace/utils/workspaceTabPersistence';
 import { isWorkspaceResultInspectorCode } from '@/store/workspace/utils/resultInspector';
@@ -59,6 +63,7 @@ import jcefApi from '@/jcef';
 
 import { copyToClipboard, getTemporaryId, isTemporaryId } from '@/utils';
 import { resolveDataSourceIdentityColor } from '@/utils/dataSourceIdentity';
+import { isDatabaseCapabilitySupported } from '@/utils/databaseJudgments';
 
 import { useIndexDBStore } from '@/store/indexDB';
 import { getDatabaseSupport } from '@/utils/database';
@@ -68,6 +73,7 @@ import {
   getLocalTextFileTabPresentation,
   SQL_FILE_EXTENSION_NAME,
 } from '../../utils/localTextFile';
+import { createSavedConsoleLoadSQL } from '../../utils/savedConsoleRestore';
 import { confirmWorkspaceTabsClose } from '@/utils/editorCloseConfirmation';
 import { resolveEditorDataSourceConnectable, resolveEditorDataSourceState } from '@/utils/editorDataSourceLifecycle';
 import { EditorType } from '@/components/SQLEditor';
@@ -87,6 +93,7 @@ import {
 } from './terminalTabPlacement';
 import { getNextActiveWorkspaceTabIdAfterClose } from './workspaceTabSelection';
 import {
+  appendWorkspaceTabToPane,
   areWorkspaceTabSplitLayoutsEqual,
   collectWorkspaceTabPaneIds,
   createWorkspaceTabSplitNode,
@@ -106,6 +113,7 @@ const SplitPaneAny = SplitPane as any;
 const MAIN_WORKSPACE_TAB_PANE: WorkspaceTabPaneId = 'main';
 const SPLIT_WORKSPACE_TAB_PANE: WorkspaceTabPaneId = 'split';
 const WORKSPACE_TAB_PANE_DROPPABLE_PREFIX = 'workspace-tab-pane:';
+const WORKSPACE_TAB_HEADER_HEIGHT = 36;
 const WORKSPACE_TAB_WIDTH = 200;
 const WORKSPACE_TAB_HORIZONTAL_RESIZE_CLASS = 'WorkspaceTabHorizontalResizing';
 const WORKSPACE_TAB_VERTICAL_RESIZE_CLASS = 'WorkspaceTabVerticalResizing';
@@ -359,6 +367,19 @@ function rebuildSqlExecuteTabData(item: IWorkspaceTab) {
           } as any)
           .then((res) => res.triggerBody);
       },
+    };
+  }
+
+  const savedConsoleLoadSQL = createSavedConsoleLoadSQL({
+    tabId: item.id,
+    tabType: item.type,
+    uniqueData,
+    readSavedConsole: historyService.getSavedConsole,
+  });
+  if (savedConsoleLoadSQL) {
+    return {
+      ...uniqueData,
+      loadSQL: savedConsoleLoadSQL,
     };
   }
 
@@ -824,6 +845,9 @@ const WorkspaceTabs = memo(() => {
   // The split box does not exist in an empty workspace. Re-run when the first
   // tab mounts even if the normalized split layout remains null.
   useLayoutEffect(() => {
+    if (!workspaceTabSplitLayout) {
+      return;
+    }
     const container = splitTabBoxRef.current;
     if (!container) {
       return;
@@ -887,6 +911,7 @@ const WorkspaceTabs = memo(() => {
     tabs: IWorkspaceTab[],
     layout: IWorkspaceTabSplitLayout | null | undefined = useWorkspaceStore.getState().workspaceTabSplitLayout,
     nextActiveConsoleId: string | number | null | undefined = useWorkspaceStore.getState().activeConsoleId,
+    nextRecentlyClosedWorkspaceTabs?: IWorkspaceTab[],
   ) => {
     const orderedTabs = orderPinnedWorkspaceTabsFirst(tabs);
     const orderedLayout = orderSplitLayoutPaneIdsByPinned(layout || null, orderedTabs);
@@ -901,6 +926,9 @@ const WorkspaceTabs = memo(() => {
     };
     if (!areWorkspaceTabSplitLayoutsEqual(currentState.workspaceTabSplitLayout, normalizedLayout)) {
       nextState.workspaceTabSplitLayout = normalizedLayout;
+    }
+    if (nextRecentlyClosedWorkspaceTabs !== undefined) {
+      nextState.recentlyClosedWorkspaceTabs = nextRecentlyClosedWorkspaceTabs;
     }
     useWorkspaceStore.setState(nextState);
   };
@@ -1018,25 +1046,22 @@ const WorkspaceTabs = memo(() => {
     });
   };
 
-  const rememberClosedWorkspaceTabs = (tabs: IWorkspaceTab[]) => {
+  const createRecentlyClosedWorkspaceTabs = (tabs: IWorkspaceTab[]) => {
+    const currentRecentlyClosed = useWorkspaceStore.getState().recentlyClosedWorkspaceTabs || [];
     if (!tabs.length) {
-      return;
+      return currentRecentlyClosed;
     }
     const currentEditorList = useWorkspaceStore.getState().editorList || {};
     const snapshots = tabs
       .map((tab) => createPersistableWorkspaceTabSnapshot(tab, currentEditorList[tab.id]?.getValue?.()))
       .filter(Boolean) as IWorkspaceTab[];
     if (!snapshots.length) {
-      return;
+      return currentRecentlyClosed;
     }
-    const currentRecentlyClosed = useWorkspaceStore.getState().recentlyClosedWorkspaceTabs || [];
-    const nextRecentlyClosedWorkspaceTabs = [...snapshots, ...currentRecentlyClosed].slice(
+    return [...snapshots, ...currentRecentlyClosed].slice(
       0,
       RECENTLY_CLOSED_WORKSPACE_TAB_LIMIT,
     );
-    useWorkspaceStore.setState({
-      recentlyClosedWorkspaceTabs: nextRecentlyClosedWorkspaceTabs,
-    });
   };
 
   const closeWorkspaceTabs = (tabs: IWorkspaceTab[]) => {
@@ -1053,8 +1078,13 @@ const WorkspaceTabs = memo(() => {
       layout: workspaceTabSplitLayout,
       orderedNextWorkspaceTabList,
     });
-    rememberClosedWorkspaceTabs(closableTabs);
-    setWorkspaceTabsState(orderedNextWorkspaceTabList, workspaceTabSplitLayout, nextActiveConsoleId);
+    const nextRecentlyClosedWorkspaceTabs = createRecentlyClosedWorkspaceTabs(closableTabs);
+    setWorkspaceTabsState(
+      orderedNextWorkspaceTabList,
+      workspaceTabSplitLayout,
+      nextActiveConsoleId,
+      nextRecentlyClosedWorkspaceTabs,
+    );
 
     if (closeTabIds.has(activeConsoleId as any)) {
       setActiveConsoleId(nextActiveConsoleId);
@@ -1093,30 +1123,22 @@ const WorkspaceTabs = memo(() => {
     }
   };
 
+  const appendNewConsoleToPane = (consoleId: string | number, targetPaneId?: WorkspaceTabPaneId) => {
+    const currentLayout = useWorkspaceStore.getState().workspaceTabSplitLayout;
+    if (!currentLayout) {
+      return;
+    }
+    const activePaneId = targetPaneId || currentLayout.activePane || MAIN_WORKSPACE_TAB_PANE;
+    updateWorkspaceTabSplitLayout(appendWorkspaceTabToPane(currentLayout, consoleId, activePaneId));
+  };
+
   const createNewConsole = (targetPaneId?: WorkspaceTabPaneId) => {
-    const appendNewConsoleToActivePane = (consoleId: string | number) => {
-      const currentLayout = useWorkspaceStore.getState().workspaceTabSplitLayout;
-      if (!currentLayout) {
-        return;
-      }
-      const activePaneId = targetPaneId || currentLayout.activePane || MAIN_WORKSPACE_TAB_PANE;
-      updateWorkspaceTabSplitLayout({
-        ...currentLayout,
-        activePane: activePaneId,
-        paneTabIds: {
-          ...currentLayout.paneTabIds,
-          [activePaneId]: [...(currentLayout.paneTabIds[activePaneId] || []), consoleId],
-        },
-        activeTabIds: {
-          ...currentLayout.activeTabIds,
-          [activePaneId]: consoleId,
-        },
-      });
-    };
+    const appendNewConsoleToActivePane = (consoleId: string | number) =>
+      appendNewConsoleToPane(consoleId, targetPaneId);
 
     if (zoerBoundInfo) {
       const param: any = zoerBoundInfo;
-      createConsole(param).then(appendNewConsoleToActivePane);
+      void handleConsoleCreation(createConsole(param), appendNewConsoleToActivePane);
       return;
     }
     if (currentTreeNode?.extraParams?.dataSourceId) {
@@ -1129,7 +1151,7 @@ const WorkspaceTabs = memo(() => {
         databaseName: currentTreeNode.extraParams.databaseName,
         schemaName: currentTreeNode.extraParams.schemaName,
       };
-      createConsole(param).then(appendNewConsoleToActivePane);
+      void handleConsoleCreation(createConsole(param), appendNewConsoleToActivePane);
     } else if (dataSourceList?.[0]?.extraParams) {
       const param: any = {
         dataSourceId: dataSourceList[0].extraParams.dataSourceId,
@@ -1138,7 +1160,7 @@ const WorkspaceTabs = memo(() => {
         environment: dataSourceList[0].extraParams.environment,
         databaseType: dataSourceList[0].extraParams.databaseType,
       };
-      createConsole(param).then(appendNewConsoleToActivePane);
+      void handleConsoleCreation(createConsole(param), appendNewConsoleToActivePane);
     }
   };
 
@@ -1247,7 +1269,10 @@ const WorkspaceTabs = memo(() => {
         }
         return t;
       }) || [];
-    setWorkspaceTabsState(list, workspaceTabSplitLayout);
+    // This handler is captured by the memoized tab bodies, which are no longer
+    // rebuilt on a tab switch. Let setWorkspaceTabsState read the current layout
+    // from the store instead of writing back the layout of an earlier render.
+    setWorkspaceTabsState(list);
   };
 
   const togglePinWorkspaceTab = (tab: ITabItem) => {
@@ -1361,18 +1386,7 @@ const WorkspaceTabs = memo(() => {
     }
     const activePaneId = workspaceTabSplitLayout?.activePane || MAIN_WORKSPACE_TAB_PANE;
     const nextLayout = workspaceTabSplitLayout
-      ? {
-          ...workspaceTabSplitLayout,
-          activePane: activePaneId,
-          paneTabIds: {
-            ...workspaceTabSplitLayout.paneTabIds,
-            [activePaneId]: [...(workspaceTabSplitLayout.paneTabIds[activePaneId] || []), nextTab.id],
-          },
-          activeTabIds: {
-            ...workspaceTabSplitLayout.activeTabIds,
-            [activePaneId]: nextTab.id,
-          },
-        }
+      ? appendWorkspaceTabToPane(workspaceTabSplitLayout, nextTab.id, activePaneId)
       : workspaceTabSplitLayout;
     setWorkspaceTabsState([...(workspaceTabList || []), nextTab], nextLayout, nextTab.id);
     setActiveConsoleId(nextTab.id);
@@ -1742,7 +1756,7 @@ const WorkspaceTabs = memo(() => {
       );
     }
 
-    return (
+    const editor = (
       <SQLExecute
         workspaceTabsTitle={item.title}
         boundInfo={boundInfo}
@@ -1753,6 +1767,9 @@ const WorkspaceTabs = memo(() => {
         dataSourceState={dataSourceState}
       />
     );
+    return item.type === WorkspaceTabType.LocalSQLFile
+      ? <LocalFileTabContent tab={item}>{editor}</LocalFileTabContent>
+      : editor;
   };
 
   // Render the table editor.
@@ -1830,6 +1847,42 @@ const WorkspaceTabs = memo(() => {
     return <AccountPrivilegePanel uniqueData={uniqueData} />;
   };
 
+  const renderActiveTransactions = (item: IWorkspaceTab) => {
+    const { uniqueData } = item;
+    if (
+      !uniqueData?.dataSourceId ||
+      !isDatabaseCapabilitySupported(
+        uniqueData.databaseType,
+        DatabaseCapability.ACTIVE_TRANSACTION_INSPECTION,
+      )
+    ) {
+      return;
+    }
+    return (
+      <div style={{ height: '100%', overflow: 'auto', padding: 12 }}>
+        <ActiveTransactionsContent
+          dataSourceId={uniqueData.dataSourceId}
+          databaseName={uniqueData.databaseName}
+          schemaName={uniqueData.schemaName}
+          onInspectConnection={({ connectionId, sql }) => {
+            const creation = createConsole({
+              name: i18n('workspace.ops.sessionThreadTitle', connectionId),
+              ddl: sql,
+              dataSourceId: uniqueData.dataSourceId!,
+              dataSourceName: uniqueData.dataSourceName!,
+              environmentId: uniqueData.environmentId,
+              environment: uniqueData.environment,
+              databaseType: uniqueData.databaseType!,
+              databaseName: uniqueData.databaseName,
+              schemaName: uniqueData.schemaName,
+            });
+            void handleConsoleCreation(creation, (consoleId) => appendNewConsoleToPane(consoleId));
+          }}
+        />
+      </div>
+    );
+  };
+
   const renderContentDiff = (item: IWorkspaceTab) => {
     const { uniqueData } = item;
     return (
@@ -1878,6 +1931,8 @@ const WorkspaceTabs = memo(() => {
         return renderRedisAllData(item);
       case WorkspaceTabType.AccountPrivileges:
         return renderAccountPrivileges(item);
+      case WorkspaceTabType.ActiveTransactions:
+        return renderActiveTransactions(item);
       case WorkspaceTabType.ContentDiff:
         return renderContentDiff(item);
       case WorkspaceTabType.Terminal:
@@ -1928,6 +1983,7 @@ const WorkspaceTabs = memo(() => {
         pinned: item.pinned,
         accentColor: dataSourceId ? dataSourceIdentityColor : undefined,
         destroyOnHide: !!item.uniqueData?.filePreviewMimeType,
+        lazyMount: item.type === WorkspaceTabType.LocalSQLFile,
         styles: {
           width: WORKSPACE_TAB_WIDTH,
           maxWidth: WORKSPACE_TAB_WIDTH,
@@ -1940,9 +1996,12 @@ const WorkspaceTabs = memo(() => {
   };
 
   // Tab list.
+  // The active tab id must not be a dependency here: tab bodies stay mounted
+  // and own their own data loading, so rebuilding every body element on a tab
+  // switch re-renders (and previously re-requested) all open tabs.
   const workspaceTabItems = useMemo(() => {
     return getWorkspaceTabItems(workspaceTabList || []);
-  }, [workspaceTabList, activeConsoleId, dataSourceList]);
+  }, [workspaceTabList, dataSourceList]);
   const workspaceTabItemMap = useMemo(
     () => new Map(workspaceTabItems.map((item) => [item.key, item])),
     [workspaceTabItems],
@@ -2064,7 +2123,7 @@ const WorkspaceTabs = memo(() => {
         }}
       >
         <CustomTabs
-          height={36}
+          height={WORKSPACE_TAB_HEADER_HEIGHT}
           hideAdd={hideAdd}
           className={styles.tabHeaderBox}
           onChange={(key) => onPaneTabChange(paneId, key)}
@@ -2149,16 +2208,25 @@ const WorkspaceTabs = memo(() => {
           const paneId = activeTabPaneIds.get(item.key);
           const bounds = paneId ? paneContentBounds[paneId] : undefined;
           const isActive = paneId !== undefined;
+          const fillsSinglePane = isActive && !workspaceTabSplitLayout;
+          const isVisible = fillsSinglePane || !!bounds;
           if (item.destroyOnHide && !isActive) {
             return null;
           }
           return (
             <div
               key={item.key}
-              aria-hidden={!bounds}
-              className={`${styles.workspaceTabContentItem} ${bounds ? styles.workspaceTabContentItemActive : ''}`}
+              aria-hidden={!isVisible}
+              className={`${styles.workspaceTabContentItem} ${isVisible ? styles.workspaceTabContentItemActive : ''}`}
               style={
-                bounds
+                fillsSinglePane
+                  ? {
+                      top: WORKSPACE_TAB_HEADER_HEIGHT,
+                      right: 0,
+                      bottom: 0,
+                      left: 0,
+                    }
+                  : bounds
                   ? {
                       left: bounds.left,
                       top: bounds.top,
@@ -2168,7 +2236,7 @@ const WorkspaceTabs = memo(() => {
                   : undefined
               }
             >
-              {item.children}
+              <LazyMount active={isActive || !item.lazyMount}>{item.children}</LazyMount>
             </div>
           );
         })}
