@@ -20,7 +20,6 @@ import SelectionAggregates from '../SelectionAggregates';
 import { IExecuteSqlParams, IManageResultData } from '@/typings';
 import { Button, Tabs, Tooltip } from 'antd';
 import i18n from '@/i18n';
-import { copyToClipboard } from '@/utils';
 import StatusBar, { StatusBarRef } from '../StatusBar';
 import { getBlankCreateCellValue, transformOperations } from '@/blocks/SearchResult/utils';
 import MonacoEditorErrorTips from '@/components/SQLEditor/components/MonacoEditorErrorTips';
@@ -29,6 +28,7 @@ import { ITableInstance } from '@/blocks/CanvasTable/typings';
 import {
   ShortcutAction,
   ShortcutOverrides,
+  ShortcutScope,
   getEffectiveShortcutConfigMap,
   isShortcutEventMatch,
 } from '@/constants/shortcut';
@@ -49,7 +49,7 @@ import {
   toggleResultInspectorMode,
   WORKSPACE_RESULT_INSPECTOR_PORTAL_ID,
 } from '@/store/workspace/utils/resultInspector';
-import { Modal, staticMessage } from '@chat2db/ui';
+import { Modal } from '@chat2db/ui';
 import { PanelRight, SquareSquare, X } from 'lucide-react';
 import {
   applyResultSearchVisibilityAction,
@@ -63,6 +63,9 @@ import {
 import { resolveResultInspectorActiveCell } from '../ResultSetTable/selectionState';
 import { areResultCellValuesEquivalent } from './inspectorState';
 import SqlExecutionLoading from '@/components/SqlExecutionLoading';
+import { hasPendingResultEdit, resolvePendingResultEditOperations } from './resultEditActions';
+import type { CopyRequestSignal, ResultCopyOperation } from '../ResultSetTable/copyValues';
+import { cancelResultCopy } from '../ResultSetTable/copyResultData';
 
 interface IProps {
   resultData: IManageResultData;
@@ -89,6 +92,7 @@ export default memo<IProps>(
     const screenResultRef = useRef<IScreeningResultRef>(null);
     const resultSetTableRef = useRef<ResultSetTableRef>(null);
     const [hasOperationRecord, setHasOperationRecord] = useState(false);
+    const [hasActiveEditorChange, setHasActiveEditorChange] = useState(false);
     const sqlPreviewExecuteRef = useRef<SQLPreviewExecuteRef>(null);
     const sidebarViewDataRef = useRef<ViewDataRef>(null);
     const modalViewDataRef = useRef<ViewDataRef>(null);
@@ -121,6 +125,7 @@ export default memo<IProps>(
     const currentWorkspaceExtend = useWorkspaceStore((state) => state.currentWorkspaceExtend);
     const inspectorExtendCode = useMemo(() => getWorkspaceResultInspectorCode(searchAreaId), [searchAreaId]);
     const inspectorSidebarOpen = currentWorkspaceExtend === inspectorExtendCode;
+    const hasPendingChanges = hasPendingResultEdit(hasOperationRecord, hasActiveEditorChange);
     const inspectorOpen = inspectorSidebarOpen || inspectorModalOpen;
     const shortcutOverrides = useGlobalStore((s) => s.shortcutOverrides);
     const shortcutConfig = useMemo(
@@ -145,6 +150,7 @@ export default memo<IProps>(
 
     useEffect(() => {
       setResultData(props.resultData);
+      setHasActiveEditorChange(false);
     }, [props.resultData]);
 
     useEffect(() => {
@@ -240,6 +246,8 @@ export default memo<IProps>(
     const handleExecuteSQL = useCallback(
       (pagingOverride?: Partial<ResultPaging>) => {
         if (!canExecuteSQL()) return;
+        const table = resultSetTableRef.current?.tableInstance;
+        if (table) cancelResultCopy(table);
         // Clear operation records
         resultSetTableRef.current?.operationRecordUtils?.clearOperationRecord?.();
         // If there is no executeSqlParams, the execution information is not known, and no execution is performed.
@@ -294,18 +302,29 @@ export default memo<IProps>(
     const completeActiveEditor = useCallback(async () => {
       await Promise.resolve(resultSetTableRef.current?.tableInstance?.completeEditCell?.());
       await new Promise((resolve) => setTimeout(resolve, 0));
+      setHasActiveEditorChange(false);
     }, []);
 
-    const handleUpdateSubmit = useCallback(() => {
-      completeActiveEditor().then(() => {
-        const operations = resultSetTableRef.current?.operationRecordUtils?.getOperationChangeDetail();
-        sqlPreviewExecuteRef.current?.handleExecuteSql({
-          operations: transformOperations(operations, resultData.headerList),
-          resultData,
-          callback: setSubmitLoading,
-        });
+    const getPendingEditOperations = useCallback(
+      () =>
+        resolvePendingResultEditOperations({
+          completeActiveEditor,
+          getOperations: () => resultSetTableRef.current?.operationRecordUtils?.getOperationChangeDetail(),
+        }),
+      [completeActiveEditor],
+    );
+
+    const handleUpdateSubmit = useCallback(async () => {
+      const operations = await getPendingEditOperations();
+      if (!operations.length) {
+        return;
+      }
+      sqlPreviewExecuteRef.current?.handleExecuteSql({
+        operations: transformOperations(operations, resultData.headerList),
+        resultData,
+        callback: setSubmitLoading,
       });
-    }, [completeActiveEditor, resultData]);
+    }, [getPendingEditOperations, resultData]);
 
     useEffect(() => {
       const handleKeyDown = (e: KeyboardEvent) => {
@@ -334,7 +353,7 @@ export default memo<IProps>(
         }
         if (isShortcutEventMatch(e, shortcutConfig[ShortcutAction.ResultSubmit].binding)) {
           e.preventDefault();
-          if (hasOperationRecord) {
+          if (hasPendingChanges || resultSetTableRef.current?.tableInstance?.editorManager?.editingEditor) {
             handleUpdateSubmit();
           }
         }
@@ -348,7 +367,7 @@ export default memo<IProps>(
       return () => {
         resultSetContent?.removeEventListener('keydown', handleKeyDown);
       };
-    }, [hasOperationRecord, handleSearch, handleUpdateSubmit, shortcutConfig]);
+    }, [handleSearch, handleUpdateSubmit, hasPendingChanges, shortcutConfig]);
 
     // SQL execution successful
     const handleExecuteSuccess = useCallback(() => {
@@ -384,21 +403,23 @@ export default memo<IProps>(
       resultSetTableRef.current?.operationRecordUtils?.handleDeleteRow();
     }, []);
 
-    const handleRevocation = useCallback(() => {
+    const handleRevocation = useCallback(async () => {
+      await completeActiveEditor();
       resultSetTableRef.current?.operationRecordUtils?.handleRevocation();
-    }, []);
+    }, [completeActiveEditor]);
 
     const handleOperationChange = useCallback((_hasOperationRecord) => {
       setHasOperationRecord(_hasOperationRecord);
     }, []);
 
-    const handleViewSQl = () => {
-      completeActiveEditor().then(() => {
-        const operations = resultSetTableRef.current?.operationRecordUtils?.getOperationChangeDetail();
-        sqlPreviewExecuteRef.current?.handleViewSQL({
-          operations: transformOperations(operations, resultData.headerList),
-          resultData,
-        });
+    const handleViewSQl = async () => {
+      const operations = await getPendingEditOperations();
+      if (!operations.length) {
+        return;
+      }
+      sqlPreviewExecuteRef.current?.handleViewSQL({
+        operations: transformOperations(operations, resultData.headerList),
+        resultData,
       });
     };
 
@@ -510,33 +531,26 @@ export default memo<IProps>(
     const onTableOperationUtils = useMemo(() => {
       return {
         // Copy as insert or update or where statement
-        copyGenerateSQL: (operations: any) => {
-          executeSql
-            .getCopyUpdateDataSql({
+        generateCopySQL: (operations: ResultCopyOperation[], signal: CopyRequestSignal) =>
+          executeSql.getCopyUpdateDataSql(
+            {
               ...(resultData.executeSqlParams || {}),
               tableName: resultData.tableName,
               headerList: resultData.headerList,
               operations: transformOperations(operations, resultData.headerList),
-            })
-            .then((sql) => {
-              copyToClipboard(sql);
-            });
-        },
-        copyGenerateInValues: (operations: any) => {
-          executeSql
-            .getCopyInValuesSql({
-              ...(resultData.executeSqlParams || {}),
-              headerList: resultData.headerList,
-              sourceType: 'RESULT_SET',
-              operations: transformOperations(operations, resultData.headerList),
-            })
-            .then((sql) => {
-              if (copyToClipboard(sql)) {
-                staticMessage.success(i18n('common.button.copySuccessfully'));
-              } else {
-                staticMessage.warning(i18n('common.sqlInValues.copyFailed'));
-              }
-            });
+              errorLevel: false,
+            },
+            { signal },
+          ),
+        generateCopyInValues: (operations: ResultCopyOperation[], signal: CopyRequestSignal) => {
+          const request = {
+            ...(resultData.executeSqlParams || {}),
+            headerList: resultData.headerList,
+            sourceType: 'RESULT_SET' as const,
+            operations: transformOperations(operations, resultData.headerList),
+            errorLevel: false as const,
+          };
+          return executeSql.getCopyInValuesSql(request, { signal });
         },
         handleViewUpdateData: (params) => {
           openValueInspector(params);
@@ -814,14 +828,20 @@ export default memo<IProps>(
 
     return (
       <>
-        <div tabIndex={0} className={cx(styles.container)} ref={resultSetRef} id={searchAreaId}>
+        <div
+          tabIndex={0}
+          data-shortcut-scope={ShortcutScope.ResultSet}
+          className={cx(styles.container)}
+          ref={resultSetRef}
+          id={searchAreaId}
+        >
           {(executing || submitLoading) && (
             <SqlExecutionLoading onCancel={executing ? stopExecuteSQL : undefined} />
           )}
           <>
             <ResultSetToolbar
               handleToolbarOperation={handleToolbarOperation}
-              hasOperationRecord={hasOperationRecord}
+              hasPendingChanges={hasPendingChanges}
               resultData={resultData}
               activeFilterCount={activeFilterCount}
               onClearAllFilters={handleClearAllFilters}
@@ -854,6 +874,7 @@ export default memo<IProps>(
                   resultData={resultData}
                   setOrderByText={setOrderByText}
                   onOperationChange={handleOperationChange}
+                  onActiveEditChange={setHasActiveEditorChange}
                   onTableOperationUtils={onTableOperationUtils}
                   onFilterCountChange={setActiveFilterCount}
                   onSelectionChange={handleSelectionChange}
