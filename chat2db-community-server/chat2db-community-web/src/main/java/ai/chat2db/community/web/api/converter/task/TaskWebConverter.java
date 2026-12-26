@@ -2,11 +2,16 @@ package ai.chat2db.community.web.api.converter.task;
 
 import ai.chat2db.community.domain.api.enums.ExportSizeEnum;
 import ai.chat2db.community.domain.api.enums.ExportScopeTypeEnum;
+import ai.chat2db.community.domain.api.model.task.CsvOptions;
+import ai.chat2db.community.domain.api.model.task.ExportCsvOptions;
 import ai.chat2db.community.domain.api.model.task.ExportTaskSpec;
+import ai.chat2db.community.domain.api.model.task.ImportDuplicatePolicy;
+import ai.chat2db.community.domain.api.model.task.ImportFailurePolicy;
 import ai.chat2db.community.domain.api.model.task.ImportTaskSpec;
 import ai.chat2db.community.domain.api.model.task.TaskFileFormat;
 import ai.chat2db.community.domain.api.model.task.TaskTargetSnapshot;
 import ai.chat2db.community.domain.api.model.task.TaskType;
+import ai.chat2db.community.tools.exception.BusinessException;
 import ai.chat2db.community.web.api.model.request.task.TaskExportRequest;
 import ai.chat2db.community.web.api.model.request.task.TaskImportRequest;
 import org.apache.commons.collections4.CollectionUtils;
@@ -27,6 +32,10 @@ public class TaskWebConverter {
         if (TaskType.SQL_EXPORT.name().equals(taskType)) {
             format = TaskFileFormat.SQL.name();
         }
+        // CSV output options only exist for a CSV export; other formats keep them null so their spec
+        // cannot claim a character set the writer never uses.
+        ExportCsvOptions csvOptions = TaskFileFormat.CSV.name().equals(format)
+                ? ExportCsvOptions.of(request.getEncoding(), request.getDelimiter()) : null;
         return ExportTaskSpec.builder()
                 .taskType(taskType)
                 .taskName(StringUtils.defaultIfBlank(request.getTaskName(),
@@ -42,6 +51,8 @@ public class TaskWebConverter {
                 .scope(normalize(request.getScope()))
                 .containData(request.getContainData())
                 .containsHeader(request.getContainsHeader())
+                .encoding(csvOptions == null ? null : csvOptions.getEncoding())
+                .delimiter(csvOptions == null ? null : csvOptions.getDelimiter())
                 .exportPath(request.getExportPath())
                 .suggestedFileName(request.getSuggestedFileName())
                 .build();
@@ -58,18 +69,57 @@ public class TaskWebConverter {
                 .target(target(request.getDataSourceId(), request.getDatabaseName(), request.getSchemaName(),
                         request.getTableName()))
                 .sourceFile(sourceFile)
+                .importFileId(request.getFileId())
                 .displayFileName(StringUtils.defaultIfBlank(request.getDisplayFileName(), fileName(sourceFile)))
                 .format(format)
                 .dataTimeFormat(request.getDataTimeFormat())
+                .csvOptions(csvOptions(format, request.getCsvOptions()))
+                .excelOptions(("XLS".equals(format) || "XLSX".equals(format)) && request.getExcelOptions() != null
+                        ? request.getExcelOptions().validate() : null)
+                .jsonOptions("JSON".equals(format) && request.getJsonOptions() != null
+                        ? request.getJsonOptions().validate() : null)
+                .sqlImportOptions("SQL".equals(format) && request.getSqlImportOptions() != null
+                        ? request.getSqlImportOptions().validate() : null)
+                .mode(request.getMode())
+                .duplicatePolicy(duplicatePolicy(request.getDuplicatePolicy()))
+                .failurePolicy(failurePolicy(request.getFailurePolicy()))
                 .build();
+    }
+
+    /**
+     * Resolves the duplicate policy of a request; an absent value keeps the documented default and
+     * an unknown value is rejected instead of silently falling back to it.
+     */
+    private String duplicatePolicy(String requested) {
+        try {
+            return ImportDuplicatePolicy.from(requested).name();
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("task.import.duplicatePolicy.invalid", null, e);
+        }
+    }
+
+    /** Resolves the failure policy of a request with the same rules as the duplicate policy. */
+    private String failurePolicy(String requested) {
+        try {
+            return ImportFailurePolicy.from(requested).name();
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("task.import.failurePolicy.invalid", null, e);
+        }
+    }
+
+    private CsvOptions csvOptions(String format, CsvOptions csvOptions) {
+        if (!TaskFileFormat.CSV.name().equals(format)) {
+            return null;
+        }
+        return (csvOptions == null ? CsvOptions.defaults() : csvOptions).validate();
     }
 
     private String resolveExportTaskType(TaskExportRequest request) {
         if (StringUtils.isNotBlank(request.getTaskType())) {
-            TaskType taskType = TaskType.valueOf(normalize(request.getTaskType()));
+            TaskType taskType = taskType(request.getTaskType());
             if (taskType != TaskType.QUERY_RESULT_EXPORT && taskType != TaskType.SQL_EXPORT
                     && taskType != TaskType.TABLE_DATA_EXPORT) {
-                throw new IllegalArgumentException("Unsupported export task type: " + taskType);
+                throw new BusinessException("task.type.invalid");
             }
             return taskType.name();
         }
@@ -84,14 +134,22 @@ public class TaskWebConverter {
 
     private String resolveImportTaskType(String requestedTaskType, String format) {
         if (StringUtils.isNotBlank(requestedTaskType)) {
-            TaskType taskType = TaskType.valueOf(normalize(requestedTaskType));
+            TaskType taskType = taskType(requestedTaskType);
             if (taskType != TaskType.DATA_FILE_IMPORT && taskType != TaskType.SQL_FILE_IMPORT) {
-                throw new IllegalArgumentException("Unsupported import task type: " + taskType);
+                throw new BusinessException("task.type.invalid");
             }
             return taskType.name();
         }
         return TaskFileFormat.SQL.name().equals(format)
                 ? TaskType.SQL_FILE_IMPORT.name() : TaskType.DATA_FILE_IMPORT.name();
+    }
+
+    private TaskType taskType(String requested) {
+        try {
+            return TaskType.valueOf(normalize(requested));
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("task.type.invalid", null, e);
+        }
     }
 
     private TaskTargetSnapshot target(Long dataSourceId, String databaseName, String schemaName, String tableName) {
