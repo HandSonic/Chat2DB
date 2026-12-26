@@ -1,26 +1,27 @@
 package ai.chat2db.community.domain.core.impl.task.imports.excel;
 
 import ai.chat2db.community.domain.core.impl.task.imports.BaseImporter;
+import ai.chat2db.community.domain.core.impl.task.imports.ImportCheckpointWriter;
+import ai.chat2db.community.domain.core.impl.task.imports.ImportErrorRecorder;
+import ai.chat2db.community.domain.core.impl.task.imports.ImportResumability;
+import ai.chat2db.community.domain.core.impl.task.imports.ImportRowSkipper;
 import ai.chat2db.community.domain.core.impl.task.imports.ImportSqlExecutor;
+import ai.chat2db.community.domain.core.impl.task.imports.ImportProgressReporter;
+import ai.chat2db.community.domain.core.impl.task.imports.ImportRowSqlBuilder;
+import ai.chat2db.community.domain.api.model.task.TaskCancelledException;
 import ai.chat2db.community.domain.api.model.task.ImportTaskSpec;
 import ai.chat2db.community.domain.api.model.task.TaskEventCode;
+import ai.chat2db.community.domain.api.model.task.TaskFileFormat;
 import ai.chat2db.community.domain.api.service.task.TaskExecutionContext;
-import ai.chat2db.spi.ISqlBuilder;
-import ai.chat2db.spi.IValueProcessor;
 import ai.chat2db.community.domain.api.model.metadata.TableColumn;
-import ai.chat2db.spi.sql.Chat2DBContext;
-import ai.chat2db.spi.model.datasource.ConnectInfo;
-import ai.chat2db.spi.model.request.SingleInsertSqlRequest;
-import com.alibaba.excel.EasyExcel;
-import com.alibaba.excel.context.AnalysisContext;
-import com.alibaba.excel.event.AnalysisEventListener;
-import com.alibaba.excel.metadata.data.ReadCellData;
-import com.alibaba.excel.support.ExcelTypeEnum;
-import com.alibaba.excel.util.ConverterUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 import java.io.File;
+import ai.chat2db.community.domain.api.model.task.CsvOptions;
+import ai.chat2db.community.domain.api.model.task.ExcelOptions;
+import ai.chat2db.community.domain.core.impl.task.imports.reader.ExcelImportReader;
+import ai.chat2db.community.domain.core.impl.task.imports.reader.ImportCell;
 import java.util.*;
 
 
@@ -29,159 +30,179 @@ public abstract class BaseExcelImporter extends BaseImporter {
     @Override
     protected void doImportData(ImportTaskSpec spec, TaskExecutionContext context, List<TableColumn> columns) {
         context.checkCancelled();
-        ExcelTypeEnum excelType = getExcelType();
-        NoModelDataListener noModelDataListener = new NoModelDataListener(spec, context, columns);
-        EasyExcel.read(new File(spec.getSourceFile()), noModelDataListener)
-                .excelType(excelType)
-                .sheet()
-                .headRowNumber(1)
-                .doRead();
-        context.checkCancelled();
-
+        ExcelOptions options = (spec.getExcelOptions() == null ? new ExcelOptions() : spec.getExcelOptions()).validate();
+        spec.setExcelOptions(options);
+        ImportCheckpointWriter checkpoints = new ImportCheckpointWriter(context, spec);
+        ImportRowSkipper skipper = new ImportRowSkipper(spec);
+        try (ImportErrorRecorder errors = new ImportErrorRecorder(context, spec)) {
+            NoModelDataListener listener = new NoModelDataListener(spec, context, columns, checkpoints, errors);
+            ExcelImportReader.read(new File(spec.getSourceFile()), options, Integer.MAX_VALUE,
+                    CSVImporter.mappedSourceColumnCount(spec), listener::acceptHead,
+                    skippedRows(skipper, listener), context::checkCancelled);
+            context.logInfo(TaskEventCode.FILE_READ_COMPLETED.name(), "Import file read completed");
+            listener.finish();
+            context.checkCancelled();
+            checkpoints.flush();
+        } catch (RuntimeException | Error failure) {
+            // The rows of the last committed batch are the resumable position; write it even when
+            // this run is about to fail.
+            checkpoints.flush();
+            throw failure;
+        }
     }
 
-    protected abstract ExcelTypeEnum getExcelType();
+    /**
+     * Applies the resume gate between the format reader and the batch listener: the rows of an
+     * already stored prefix are dropped, while the source row numbers of everything else stay
+     * exactly as the original run reported them.
+     */
+    private static java.util.function.BiConsumer<Map<Integer, ImportCell>, Integer> skippedRows(
+            ImportRowSkipper skipper, NoModelDataListener listener) {
+        return (cells, rowNumber) -> {
+            if (!skipper.skipNext()) {
+                listener.acceptCells(cells, rowNumber);
+            }
+        };
+    }
 
+    /**
+     * Import options may restrict the source row range; when they do, the number of source rows is
+     * known and progress can be linear in the processed rows.
+     */
+    private static Long configuredTotalRows(ImportTaskSpec spec) {
+        boolean csv = TaskFileFormat.CSV.name().equalsIgnoreCase(spec.getFormat());
+        Integer dataStartRow;
+        Integer dataEndRow;
+        if (csv) {
+            CsvOptions options = spec.getCsvOptions();
+            dataStartRow = options == null ? null : options.getDataStartRow();
+            dataEndRow = options == null ? null : options.getDataEndRow();
+        } else {
+            ExcelOptions options = spec.getExcelOptions();
+            dataStartRow = options == null ? null : options.getDataStartRow();
+            dataEndRow = options == null ? null : options.getDataEndRow();
+        }
+        if (dataStartRow == null || dataEndRow == null || dataEndRow < dataStartRow) {
+            return null;
+        }
+        return (long) (dataEndRow - dataStartRow + 1);
+    }
 
-    public class NoModelDataListener extends AnalysisEventListener<Map<Integer, String>> {
-
-
-        private final ImportTaskSpec spec;
+    public class NoModelDataListener {
 
         private final TaskExecutionContext taskContext;
 
-        private final List<TableColumn> columns;
+        /** Pending parameter rows for {@link ImportRowSqlBuilder#insertTemplate()}. */
+        private List<List<Object>> parameterRows;
 
-        private Map<String, Integer> headMap;
+        /** Source row number per pending parameter row, for the error artifact. */
+        private List<Long> rowNumbers;
 
-        private List<TableColumn> tableColumns;
+        private long successCount;
 
-        private List<String> tableColumnList;
+        private long skippedCount;
 
-        private List<String> sqlList;
+        /** Every data row the reader emitted, so the resumable position follows the source file. */
+        private long consumedRows;
 
         private static final int BATCH_SIZE = 1000;
 
-        private final IValueProcessor valueProcessor;
-
-        private final ConnectInfo connectInfo;
-
-        private final ISqlBuilder sqlBuilder;
-
         private final ImportSqlExecutor sqlExecutor;
 
+        private final ImportRowSqlBuilder rowSqlBuilder;
+
+        private final ImportProgressReporter progressReporter;
+
+        private final ImportCheckpointWriter checkpoints;
+
+        private final ImportErrorRecorder errors;
+
         public NoModelDataListener(ImportTaskSpec spec, TaskExecutionContext taskContext,
-                List<TableColumn> columns) {
-            this.spec = spec;
-            this.columns = columns;
+                List<TableColumn> columns, ImportCheckpointWriter checkpoints, ImportErrorRecorder errors) {
             this.taskContext = taskContext;
-            this.valueProcessor = Chat2DBContext.getDbMetaData().getValueProcessor();
-            this.connectInfo = Chat2DBContext.getConnectInfo();
-            this.sqlBuilder = Chat2DBContext.getSqlBuilder();
-            this.sqlExecutor = new ImportSqlExecutor(taskContext);
+            this.sqlExecutor = new ImportSqlExecutor(taskContext, errors);
+            this.rowSqlBuilder = new ImportRowSqlBuilder(spec, columns);
+            this.progressReporter = new ImportProgressReporter(taskContext, configuredTotalRows(spec),
+                    ImportResumability.resumeOffset(spec));
+            this.checkpoints = checkpoints;
+            this.errors = errors;
         }
 
 
-        @Override
-        public void invokeHead(Map<Integer, ReadCellData<?>> headMap, AnalysisContext context) {
+        void acceptHead(Map<Integer, String> map) {
             this.taskContext.checkCancelled();
-            Map<Integer, String> map = ConverterUtils.convertToStringMap(headMap, context);
-            this.headMap = invertMap(map);
-            this.tableColumns = getTableColumns(columns, this.headMap);
+            rowSqlBuilder.acceptHead(map);
         }
 
-        private List<TableColumn> getTableColumns(List<TableColumn> columns, Map<String, Integer> headMap) {
-            List<TableColumn> tableColumns = new ArrayList<>();
-            this.tableColumnList = new ArrayList<>();
-            for (TableColumn column : columns) {
-                if (headMap.containsKey(column.getName().toUpperCase(Locale.ROOT))) {
-                    tableColumns.add(column);
-                    this.tableColumnList.add(column.getName());
-                }
-            }
-            return tableColumns;
+        void acceptRow(Map<Integer, String> data, long sourceRowNumber) {
+            Map<Integer, ImportCell> cells = new LinkedHashMap<>();
+            if (data != null) data.forEach((index, value) -> cells.put(index, new ImportCell(value, true)));
+            acceptCells(cells, sourceRowNumber);
         }
 
-        private Map<String, Integer> invertMap(Map<Integer, String> map) {
-            Map<String, Integer> out = new HashMap(map.size());
-            Iterator it = map.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<Integer, String> entry = (Map.Entry) it.next();
-                if (entry.getValue() != null) {
-                    out.put(entry.getValue().toUpperCase(Locale.ROOT), entry.getKey());
-                }
-            }
-            return out;
-        }
-
-
-        @Override
-        public void invoke(Map<Integer, String> data, AnalysisContext context) {
+        void acceptCells(Map<Integer, ImportCell> data, long sourceRowNumber) {
             this.taskContext.checkCancelled();
+            consumedRows++;
             if (data == null || data.isEmpty()) {
+                skippedCount++;
                 return;
             }
-            List<String> values = getValueList(data);
-
-            String sql = getInsertSql(values);
-
-            if (StringUtils.isBlank(sql)) {
+            if (parameterRows == null) {
+                parameterRows = new ArrayList<>(BATCH_SIZE);
+                rowNumbers = new ArrayList<>(BATCH_SIZE);
+            }
+            List<Object> parameters;
+            try {
+                parameters = rowSqlBuilder.parametersCells(data, sourceRowNumber);
+            } catch (TaskCancelledException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                // A value the target column cannot represent is a row failure, not a file failure;
+                // the policy decides whether the import continues (rejectRow throws on ABORT).
+                errors.rejectRow(sourceRowNumber, rowSqlBuilder.displayValuesCells(data), e);
+                skippedCount++;
                 return;
             }
-            if (sqlList == null) {
-                sqlList = new ArrayList<>();
-            }
-            sqlList.add(sql);
-            if (sqlList.size() >= BATCH_SIZE) {
+            parameterRows.add(parameters);
+            rowNumbers.add(sourceRowNumber);
+            if (parameterRows.size() >= BATCH_SIZE) {
                 executeBatchInsert();
-            } else {
-
             }
         }
 
-        private List<String> getValueList(Map<Integer, String> data) {
-            List<String> values = new ArrayList<>();
-            for (TableColumn column : tableColumns) {
-                Integer index = headMap.get(column.getName().toUpperCase(Locale.ROOT));
-                if (index == null) {
-                    values.add(null);
-                    continue;
-                }
-                String value = data.get(index);
-                if (value == null) {
-                    values.add(null);
-                } else {
-                    String stringValue = valueProcessor.getSqlValueString(getSQLDataValue(value, column));
-                    values.add(stringValue);
-                }
-            }
-            return values;
-        }
-
-        private String getInsertSql(List<String> values) {
-            return sqlBuilder.dml().buildInsert(SingleInsertSqlRequest.builder()
-                    .databaseName(connectInfo.getDatabaseName())
-                    .schemaName(connectInfo.getSchemaName())
-                    .tableName(spec.getTarget().getTableName())
-                    .columnList(this.tableColumnList)
-                    .valueList(values)
-                    .build());
-        }
-
-        @Override
-        public void doAfterAllAnalysed(AnalysisContext context) {
+        void finish() {
             this.taskContext.checkCancelled();
             executeBatchInsert();
         }
 
         private void executeBatchInsert() {
             taskContext.checkCancelled();
-            if (sqlList != null && !sqlList.isEmpty()) {
-                taskContext.logInfo(TaskEventCode.BATCH_EXECUTED.name(),
-                        String.format("Executing batch insert: %s", sqlList.size()));
-                sqlExecutor.executeBatch(sqlList);
+            if (parameterRows != null && !parameterRows.isEmpty()) {
+                int statementCount = parameterRows.size();
+                int stored;
+                try {
+                    // One prepared statement shape per batch instead of one SQL literal per row. The
+                    // executor applies the failure policy: it either rejects the batch or returns the
+                    // rows it could still store one by one.
+                    stored = sqlExecutor.executeParameterizedBatch(rowSqlBuilder.insertTemplate(),
+                            rowNumbers, parameterRows, committed -> checkpoints.batchCommitted(consumedRows));
+                } catch (TaskCancelledException e) {
+                    throw e;
+                } catch (Exception e) {
+                    taskContext.logError(TaskEventCode.IMPORT_BATCH_FAILED.name(), "Could not import batch", Map.of(
+                            "statementCount", statementCount,
+                            "message", StringUtils.defaultString(e.getMessage())));
+                    throw e;
+                }
+                successCount += stored;
+                reportImportProgress();
             }
-            sqlList = new ArrayList<>();
+            parameterRows = new ArrayList<>();
+            rowNumbers = new ArrayList<>();
+        }
+
+        private void reportImportProgress() {
+            progressReporter.report(consumedRows);
         }
     }
 
