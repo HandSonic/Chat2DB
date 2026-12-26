@@ -4,6 +4,7 @@ import ai.chat2db.community.domain.api.config.DriverConfig;
 import ai.chat2db.community.domain.api.model.PageResponse;
 import ai.chat2db.community.domain.api.model.task.ExportTaskSpec;
 import ai.chat2db.community.domain.api.model.task.Task;
+import ai.chat2db.community.domain.api.model.task.TaskCancelledException;
 import ai.chat2db.community.domain.api.model.task.TaskConstants;
 import ai.chat2db.community.domain.api.model.task.TaskErrorCode;
 import ai.chat2db.community.domain.api.model.task.TaskEvent;
@@ -12,6 +13,7 @@ import ai.chat2db.community.domain.api.model.task.TaskEventLevel;
 import ai.chat2db.community.domain.api.model.task.TaskExecutionException;
 import ai.chat2db.community.domain.api.model.task.TaskProgress;
 import ai.chat2db.community.domain.api.model.task.TaskQuery;
+import ai.chat2db.community.domain.api.model.task.TaskStage;
 import ai.chat2db.community.domain.api.model.task.TaskStatus;
 import ai.chat2db.community.domain.api.model.task.TaskStatusPatch;
 import ai.chat2db.community.domain.api.model.task.TaskTargetSnapshot;
@@ -27,6 +29,8 @@ import ai.chat2db.spi.model.datasource.ConnectInfo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
@@ -165,6 +170,34 @@ class LocalTaskManagerTest {
     }
 
     @Test
+    void unexpectedExecutorCancellationExceptionFailsRunningTask() throws Exception {
+        TestTaskStorage storage = new TestTaskStorage();
+        taskManager = manager(storage, (spec, context) -> {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("Executor stopped without a cancellation request");
+        });
+        Task task = newTask();
+
+        taskManager.submit(task, event(TaskEventCode.TASK_CREATED.name()), spec(), null, null);
+
+        assertUnexpectedCancellationFailed(storage, task);
+    }
+
+    @Test
+    void unexpectedExecutionGuardCancellationExceptionFailsRunningTask() throws Exception {
+        TestTaskStorage storage = new TestTaskStorage();
+        TaskExtensionManager extensionManager = new TaskExtensionManager(List.of(), List.of(context -> {
+            throw new CancellationException("Guard stopped without a cancellation request");
+        }));
+        taskManager = manager(storage, (spec, context) -> {}, extensionManager);
+        Task task = newTask();
+
+        taskManager.submit(task, event(TaskEventCode.TASK_CREATED.name()), spec(), null, null);
+
+        assertUnexpectedCancellationFailed(storage, task);
+    }
+
+    @Test
     void executionExceptionDetailsUseBoundedSingleLineReason() throws Exception {
         TestTaskStorage storage = new TestTaskStorage();
         String unboundedReason = "Export failed\n"
@@ -282,7 +315,7 @@ class LocalTaskManagerTest {
                 new TaskSubmission<>(task.getId(), spec(), null, invalidConnectInfo,
                         new TaskSubmissionContext(task.getId(), TaskType.QUERY_RESULT_EXPORT, null,
                                 null, null, List.of(), TaskOperation.EXPORT).toExecutionContext()),
-                runningTask, registry, storage, executor, new ArtifactService(), emptyExtensionManager());
+                runningTask, registry, storage, executor, new ArtifactServiceImpl(), emptyExtensionManager());
 
         runner.run();
 
@@ -340,8 +373,9 @@ class LocalTaskManagerTest {
         assertEquals(0, taskManager.activeTaskCount(null, null));
     }
 
-    @Test
-    void startupReconciliationCleansPreparedAndPublishedArtifactPaths() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = TaskEventCode.class, names = {"ARTIFACT_PUBLICATION_STARTED", "ARTIFACT_PUBLISHED"})
+    void startupReconciliationCleansPreparedAndPublishedArtifactPaths(TaskEventCode publicationEvent) throws Exception {
         TestTaskStorage storage = new TestTaskStorage();
         Task task = storage.create(newTask(), event(TaskEventCode.TASK_CREATED.name()));
         Path temporary = Files.writeString(
@@ -359,7 +393,7 @@ class LocalTaskManagerTest {
         storage.appendEvent(TaskEvent.builder()
                 .taskId(task.getId())
                 .level(TaskEventLevel.INFO.name())
-                .code(TaskEventCode.ARTIFACT_PUBLISHED.name())
+                .code(publicationEvent.name())
                 .message("Artifact published")
                 .details(Map.of(TaskConstants.ARTIFACT_ID_DETAIL_KEY, target.toString()))
                 .build());
@@ -433,7 +467,19 @@ class LocalTaskManagerTest {
 
     @Test
     void artifactPreparationIsPersistedBeforePublication() throws Exception {
-        TestTaskStorage storage = new TestTaskStorage();
+        AtomicReference<String> recordedTarget = new AtomicReference<>();
+        TestTaskStorage storage = new TestTaskStorage() {
+            @Override
+            public synchronized TaskEvent appendEvent(TaskEvent event) {
+                if (TaskEventCode.ARTIFACT_PUBLICATION_STARTED.name().equals(event.getCode())) {
+                    String target = (String) event.getDetails().get(TaskConstants.ARTIFACT_ID_DETAIL_KEY);
+                    assertTrue(Path.of(target).toFile().isFile());
+                    assertEquals(0, Path.of(target).toFile().length());
+                    recordedTarget.set(target);
+                }
+                return super.appendEvent(event);
+            }
+        };
         taskManager = manager(storage, (spec, context) -> {
             context.createArtifact(tempDirectory.toString(), "export.csv", "text/csv");
             context.write("value");
@@ -443,14 +489,86 @@ class LocalTaskManagerTest {
         taskManager.submit(task, event(TaskEventCode.TASK_CREATED.name()), spec(), null, null);
 
         assertTrue(storage.awaitTerminal());
+        Task completed = storage.get(task.getId()).orElseThrow();
+        assertEquals(TaskStatus.SUCCESS.name(), completed.getStatus());
+        assertEquals(completed.getArtifactId(), recordedTarget.get());
         List<String> codes = storage.listEvents(task.getId(), 0, 100).stream()
                 .map(TaskEvent::getCode)
                 .toList();
         assertTrue(codes.indexOf(TaskEventCode.ARTIFACT_PREPARED.name())
+                < codes.indexOf(TaskEventCode.ARTIFACT_PUBLICATION_STARTED.name()));
+        assertTrue(codes.indexOf(TaskEventCode.ARTIFACT_PUBLICATION_STARTED.name())
                 < codes.indexOf(TaskEventCode.ARTIFACT_PUBLISHED.name()));
         assertTrue(codes.indexOf(TaskEventCode.ARTIFACT_PUBLISHED.name())
                 < codes.indexOf(TaskEventCode.TASK_SUCCEEDED.name()));
         Files.deleteIfExists(Path.of(storage.get(task.getId()).orElseThrow().getArtifactId()));
+    }
+
+    @Test
+    void cancelRunningTaskEndsCancelledAndCancelsRegisteredResources() throws Exception {
+        TestTaskStorage storage = new TestTaskStorage();
+        CountDownLatch running = new CountDownLatch(1);
+        CountDownLatch resourceCancelled = new CountDownLatch(1);
+        taskManager = manager(storage, (spec, context) -> {
+            context.registerCancelable(resourceCancelled::countDown);
+            running.countDown();
+            try {
+                while (true) {
+                    context.checkCancelled();
+                    Thread.sleep(5L);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new TaskCancelledException();
+            }
+        });
+        Task task = newTask();
+        taskManager.submit(task, event(TaskEventCode.TASK_CREATED.name()), spec(), null, null);
+        assertTrue(running.await(5, TimeUnit.SECONDS));
+
+        assertTrue(taskManager.cancelTask(task.getId()));
+        assertTrue(resourceCancelled.await(5, TimeUnit.SECONDS), "registered work must be cancelled");
+
+        Task cancelled = storage.get(task.getId()).orElseThrow();
+        assertEquals(TaskStatus.CANCELLED.name(), cancelled.getStatus());
+        assertEquals(TaskStage.CANCELLED.name(), cancelled.getStage());
+        assertNull(cancelled.getErrorCode());
+        assertNotNull(cancelled.getFinishedAt());
+        assertTrue(storage.listEvents(task.getId(), 0, 100).stream()
+                .anyMatch(event -> TaskEventCode.TASK_CANCELLED.name().equals(event.getCode())));
+        assertFalse(taskManager.cancelTask(task.getId()), "a cancelled task is terminal");
+        assertEquals(1, storage.terminalTransitionCount());
+    }
+
+    @Test
+    void cancelTaskWithoutARunningTaskCancelsThePersistedTask() {
+        TestTaskStorage storage = new TestTaskStorage();
+        taskManager = manager(storage, (spec, context) -> {});
+        Task task = storage.create(newTask(), event(TaskEventCode.TASK_CREATED.name()));
+
+        assertTrue(taskManager.cancelTask(task.getId()));
+
+        Task cancelled = storage.get(task.getId()).orElseThrow();
+        assertEquals(TaskStatus.CANCELLED.name(), cancelled.getStatus());
+        assertEquals(TaskStage.CANCELLED.name(), cancelled.getStage());
+        assertNotNull(cancelled.getFinishedAt());
+        assertTrue(storage.listEvents(task.getId(), 0, 100).stream()
+                .anyMatch(event -> TaskEventCode.TASK_CANCELLED.name().equals(event.getCode())));
+        assertFalse(taskManager.cancelTask(task.getId()));
+        assertEquals(1, storage.terminalTransitionCount());
+    }
+
+    @Test
+    void cancelSucceededTaskIsANoOp() throws Exception {
+        TestTaskStorage storage = new TestTaskStorage();
+        taskManager = manager(storage, (spec, context) -> {});
+        Task task = newTask();
+        taskManager.submit(task, event(TaskEventCode.TASK_CREATED.name()), spec(), null, null);
+        assertTrue(storage.awaitTerminal());
+
+        assertFalse(taskManager.cancelTask(task.getId()));
+        assertEquals(TaskStatus.SUCCESS.name(), storage.get(task.getId()).orElseThrow().getStatus());
+        assertEquals(1, storage.terminalTransitionCount());
     }
 
     private LocalTaskManager manager(TestTaskStorage storage, TestExecution execution) {
@@ -475,7 +593,7 @@ class LocalTaskManagerTest {
                 execution.execute(spec, context);
             }
         };
-        return new LocalTaskManager(storage, new TaskExecutorRegistry(List.of(executor)), new ArtifactService(),
+        return new LocalTaskManager(storage, new TaskExecutorRegistry(List.of(executor)), new ArtifactServiceImpl(),
                 new ConnectionContextConverter(), extensionManager, 1, 4);
     }
 
@@ -507,12 +625,21 @@ class LocalTaskManagerTest {
                 .build();
     }
 
+    private void assertUnexpectedCancellationFailed(TestTaskStorage storage, Task task) throws InterruptedException {
+        assertTrue(storage.awaitTerminal());
+        Task failed = storage.get(task.getId()).orElseThrow();
+        assertEquals(TaskStatus.FAILED.name(), failed.getStatus());
+        assertEquals(TaskErrorCode.TASK_INTERNAL_ERROR.name(), failed.getErrorCode());
+        assertEquals("Task execution failed", failed.getErrorMessage());
+        assertEquals(1, storage.terminalTransitionCount());
+    }
+
     @FunctionalInterface
     private interface TestExecution {
         void execute(ExportTaskSpec spec, TaskExecutionContext context);
     }
 
-    private static final class TestTaskStorage implements TaskStorage {
+    private static class TestTaskStorage implements TaskStorage {
 
         private final AtomicLong ids = new AtomicLong();
         private final Map<Long, Task> tasks = new LinkedHashMap<>();
@@ -645,6 +772,26 @@ class LocalTaskManagerTest {
             tasks.remove(taskId);
             events.remove(taskId);
             commitAction.run();
+            return true;
+        }
+
+        @Override
+        public synchronized boolean saveCheckpoint(Long taskId, String checkpointJson) {
+            Task task = tasks.get(taskId);
+            if (task == null || TaskStatus.isTerminal(task.getStatus()) || checkpointJson == null) {
+                return false;
+            }
+            task.setCheckpointJson(checkpointJson);
+            return true;
+        }
+
+        @Override
+        public synchronized boolean attachErrorArtifact(Long taskId, String errorArtifactId) {
+            Task task = tasks.get(taskId);
+            if (task == null) {
+                return false;
+            }
+            task.setErrorArtifactId(errorArtifactId);
             return true;
         }
 
