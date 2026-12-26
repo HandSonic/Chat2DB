@@ -15,6 +15,7 @@ import ai.chat2db.community.domain.api.model.task.TaskTargetSnapshot;
 import ai.chat2db.community.domain.api.model.task.TaskType;
 import ai.chat2db.community.domain.api.model.task.extension.TaskOperation;
 import ai.chat2db.community.domain.api.model.task.extension.TaskSubmissionContext;
+import ai.chat2db.community.domain.api.service.task.ArtifactService;
 import ai.chat2db.community.domain.api.service.task.TaskExecutionContext;
 import ai.chat2db.community.domain.api.service.task.TaskExecutor;
 import ai.chat2db.community.domain.api.service.task.TaskStorage;
@@ -117,10 +118,12 @@ class TaskExecutorRegistryTest {
                     draftReference.set(draft);
                     context.write("value");
                 });
-        ArtifactService failingArtifactService = new ArtifactService() {
+        ArtifactService failingArtifactService = new ArtifactServiceImpl() {
             @Override
-            String publish(ArtifactDraft ignored) {
-                throw new IllegalStateException("Publish failed");
+            void moveArtifact(Path source, Path target) throws IOException {
+                // Simulate a failed atomic rename that has already left bytes in the target name.
+                Files.writeString(target, "partial");
+                throw new IOException("Publish failed");
             }
         };
         TaskRunner<ExportTaskSpec> runner = new TaskRunner<>(
@@ -146,9 +149,11 @@ class TaskExecutorRegistryTest {
                 exportExecutor(TaskType.QUERY_RESULT_EXPORT.name(),
                         (spec, context) -> {}),
                 importExecutor(TaskType.DATA_FILE_IMPORT.name())));
-        taskManager = new LocalTaskManager(storage, registry, new ArtifactService(),
+        taskManager = new LocalTaskManager(storage, registry, new ArtifactServiceImpl(),
                 new ConnectionContextConverter(), emptyExtensionManager(), 1, 1);
-        return new TaskServiceImpl(storage, taskManager, new ArtifactService());
+        return new TaskServiceImpl(storage, taskManager,
+                new TaskDeletionServiceImpl(storage, new ArtifactServiceImpl(), null), null,
+                new ConnectionContextConverter());
     }
 
     private TaskExtensionManager emptyExtensionManager() {
@@ -313,6 +318,26 @@ class TaskExecutorRegistryTest {
             tasks.remove(taskId);
             events.remove(taskId);
             commitAction.run();
+            return true;
+        }
+
+        @Override
+        public synchronized boolean saveCheckpoint(Long taskId, String checkpointJson) {
+            Task task = tasks.get(taskId);
+            if (task == null || TaskStatus.isTerminal(task.getStatus()) || checkpointJson == null) {
+                return false;
+            }
+            task.setCheckpointJson(checkpointJson);
+            return true;
+        }
+
+        @Override
+        public synchronized boolean attachErrorArtifact(Long taskId, String errorArtifactId) {
+            Task task = tasks.get(taskId);
+            if (task == null) {
+                return false;
+            }
+            task.setErrorArtifactId(errorArtifactId);
             return true;
         }
 
