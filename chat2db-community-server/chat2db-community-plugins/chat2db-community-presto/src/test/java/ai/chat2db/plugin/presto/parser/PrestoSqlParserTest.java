@@ -44,6 +44,28 @@ class PrestoSqlParserTest {
     }
 
     @Test
+    void keepsCommentsOperatorsAndSubscriptsAfterCaseEnd() {
+        String sql = "SELECT ARRAY[CASE WHEN x > 0 THEN 1 ELSE 0 END /* ; ] */ * 2,\r\n"
+                + " CASE WHEN x > 0 THEN ARRAY[1] ELSE ARRAY[2] END[1]] FROM orders";
+        for (List<Statement> statements : parseBoth(sql + "; SELECT 2")) {
+            assertEquals(List.of(sql, "SELECT 2"), statements.stream().map(Statement::getSql).toList());
+            assertEquals(2, statements.get(1).getFirstToken().getLine());
+            assertEquals(sql.length() + 2, statements.get(1).getFirstToken().getStartIndex());
+        }
+        assertTrue(parser.isSelect(sql));
+    }
+
+    @Test
+    void keepsTheLastArrayBracketAtEndOfInput() {
+        String sql = "SELECT ARRAY[CASE WHEN x > 0 THEN 1 ELSE 0 END]";
+        for (List<Statement> statements : parseBoth(sql)) {
+            assertEquals(List.of(sql), statements.stream().map(Statement::getSql).toList());
+            assertEquals("]", statements.get(0).getLastToken().getText());
+        }
+        assertTrue(parser.isSelect(sql));
+    }
+
+    @Test
     void doesNotSplitAScalarSubqueryFromItsArrayConstructor() {
         String sql = "SELECT ARRAY[(SELECT MAX(id) FROM orders)]";
         for (List<Statement> statements : parseBoth(sql + "; SELECT 2")) {

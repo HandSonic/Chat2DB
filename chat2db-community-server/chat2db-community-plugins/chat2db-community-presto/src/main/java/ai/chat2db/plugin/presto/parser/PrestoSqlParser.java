@@ -24,20 +24,26 @@ public class PrestoSqlParser extends MysqlSqlParser {
 
     @Override
     protected Lexer getLexer(String sql) {
-        if (sql.indexOf('\\') < 0 && sql.indexOf('#') < 0 && sql.indexOf(']') < 0) {
-            return super.getLexer(sql);
-        }
         // In Presto a backslash cannot escape a quote, and # cannot start a line comment.
-        // A closing bracket must also end a CASE expression, not become part of a MySQL END delimiter.
         // Change only the lexer's lookahead. Keep the original text and code-point offsets.
         var source = CharStreams.fromString(sql);
-        String input = sql.replace('\\', '\u0001').replace('#', '\u0001').replace(']', ')');
-        return new MySqlLexer(CharStreams.fromString(input)) {
+        boolean remapped = sql.indexOf('\\') >= 0 || sql.indexOf('#') >= 0;
+        var input = remapped ? CharStreams.fromString(sql.replace('\\', '\u0001').replace('#', '\u0001')) : source;
+        return new MySqlLexer(input) {
             @Override
             public Token emit() {
-                setText(source.getText(Interval.of(_tokenStartCharIndex, getCharIndex() - 1)));
-                if (getType() == RR_BRACKET && "]".equals(getText())) {
-                    setType(ERROR_RECONGNIGION);
+                if (getType() == END_SYMBOLE) {
+                    // The MySQL rule consumes punctuation after END as a custom delimiter.
+                    // In a Presto CASE, lex the next bracket, operator or comment separately.
+                    _input.seek(_tokenStartCharIndex + 3);
+                    setLine(_tokenStartLine);
+                    setCharPositionInLine(_tokenStartCharPositionInLine + 3);
+                    _hitEOF = false; // A trailing ']' may have reached EOF before the rewind.
+                    setType(END);
+                    setText(null);
+                }
+                if (remapped) {
+                    setText(source.getText(Interval.of(_tokenStartCharIndex, getCharIndex() - 1)));
                 }
                 return super.emit();
             }
